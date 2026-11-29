@@ -439,7 +439,7 @@ The following is a list of limitations and missing features:
 
  * Unordered maps in `zcbor validate` and `zcbor convert`: Map elements must be in the order given in the CDDL.
  * Generated code does not store `any` (or e.g. `cbor-any`): decoding skips it, encoding writes `nil`, and the struct has no member for it. zcbor gives a warning when generating such code.
- * Using `&()` to turn groups into choices (unions). `&()` is supported when used with `.bits`.
+ * Using `&()` or `&group-name` to turn a group with no member values into a choice.
  * Representation Types (`#x.y`), except for tags (`#6.y(foo)`) which are supported.
  * Unwrapping (`~`)
  * The control operators `.regexp`, `.ne`, `.and`, and `.within` from RFC8610.

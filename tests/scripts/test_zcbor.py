@@ -14,7 +14,7 @@ import cbor2
 from sys import exit
 from yaml import safe_load, safe_dump
 from tempfile import mkdtemp, NamedTemporaryFile
-from shutil import rmtree
+from shutil import rmtree, which
 from os import linesep
 import warnings
 
@@ -2104,7 +2104,7 @@ Cannot have .size before type
                     "  while parsing CDDL: 'a: 1, b: 1..bar'",
                     "  while parsing CDDL: '(a: 1, b: 1..bar)'",
                     "  while parsing CDDL: '&(a: 1, b: 1..bar)'",
-                    "  while parsing control group flags",
+                    "  while parsing type flags",
                 ],
             ),
         ):
@@ -2129,21 +2129,18 @@ Cannot have .size before type
                 exc = self.do_test_exception(cddl_string, prelude=False)
                 self.assertIn("Unknown type: tdate (tdate is defined in the CDDL prelude", str(exc))
 
-    def test_control_group_as_type(self):
-        for cddl_string in (
-            "colors = &(red: 1, blue: 2)\nfoo = [c: colors]",
-            "colors = &(red: 1)\nfoo = {c: colors}",
-            "colors = &(red: 1)\nfoo = 1..colors",
-            "foo = 1..colors\ncolors = &(red: 1)",
-            "foo = 1..Max\nMax = colors\ncolors = &(red: 1)",
+    def test_invalid_group_choice(self):
+        for cddl_string, expected in (
+            ("test = &missing", "Unknown group: missing"),
+            ("color = 1 / 2\ntest = &color", "& must reference a group, but color is a type."),
+            ("color = #6.1(2)\ntest = &color", "& must reference a group, but color is a type."),
+            ("test = &() ", "& requires a group with at least one member value."),
+            ("test = &colors\ncolors = (red: 1, colors)", "Circular group reference"),
+            ("test = &(a)\na = b\nb = (green: 2, a)", "Circular group reference"),
         ):
             with self.subTest(cddl_string=cddl_string):
                 exc = self.do_test_exception(cddl_string)
-                self.assertEqual(
-                    "colors is a choice from group (&(...)), which zcbor only supports with .bits, "
-                    "not as a type.",
-                    str(exc),
-                )
+                self.assertIn(expected, str(exc))
 
     def test_unknown_bits(self):
         exc = self.do_test_exception("foo = uint .bits bar")
@@ -2160,10 +2157,7 @@ Cannot have .size before type
             with self.subTest(cddl_string=cddl_string):
                 exc = self.do_test_exception(cddl_string)
                 self.assertEqual(f"Unknown type: {name}", str(exc))
-                self.assertIn(
-                    "while checking references in control group flags",
-                    zcbor.format_parsing_error(exc),
-                )
+                self.assertIn("while checking references in type flags", zcbor.format_parsing_error(exc))
 
     def test_unknown_entry_type(self):
         with self.assertRaises(zcbor.CddlParsingError) as cm:
@@ -2180,7 +2174,7 @@ Cannot have .size before type
         )
 
     def test_control_group_member_type(self):
-        exc = self.do_test_exception("foo = &(1, int)")
+        exc = self.do_test_exception("flags = &(1, int)\ntest = uint .bits flags")
         self.assertRegex(
             str(exc),
             r"control group member INT of GROUP\[(.|[\s])*?\] must be literal positive integer\.",
@@ -2249,11 +2243,11 @@ class TestUnknownTypeCLI(PopenTest, TempdTest):
             "--no-prelude or prelude=False)",
         )
 
-    def test_control_group_as_type(self):
+    def test_type_as_group(self):
         self.do_test_cli_error(
-            "colors = &(red: 1, blue: 2)\nfoo = [c: colors]",
+            "colors = 1 / 2\nfoo = [c: &colors]",
             ["-t", "foo"],
-            "colors is a choice from group (&(...))",
+            "& must reference a group, but colors is a type.",
         )
 
     def test_unknown_range_bound(self):
@@ -2757,6 +2751,67 @@ class TestControlGroups(TestCase):
         self.assertEqual(8, cddl.decode_str_yaml("8"))
         with self.assertRaises(zcbor.CddlValidationError):
             cddl.decode_str_yaml("1")
+
+
+class TestGroupChoices(PopenTest, TempdTest):
+    cddl = """
+        packet = { &(result: 1) => status, ? &(enabled: 2) => bool }
+        status = & (base-alias, ("wire" => 8, ? optional: 9), custom: [uint], extra: parenthesized)
+        parenthesized = (11)
+        base-alias = base
+        base = (success: 2, failed: 5 // late: 6)
+        base-status = &base
+        shared = &flag-values
+        flag-values = (first: 1, third: 3)
+        features = uint .bits shared
+        limit = &(upper: 4)
+        interval = 2..limit
+    """
+
+    def test_values_and_keys(self):
+        types = zcbor.DataTranslator.from_cddl(cddl_string=self.cddl).my_types
+        for value in (2, 5, 6):
+            types["base-status"].validate_obj(value)
+        types["interval"].validate_obj(4)
+        for value in (2, 5, 6, 8, 9, 11, [0]):
+            with self.subTest(value=value):
+                types["status"].validate_obj(value)
+                types["packet"].validate_obj({1: value})
+                types["packet"].validate_obj({1: value, 2: False})
+        for data in ({1: 3}, {"result": 2}, {1: 2, "enabled": True}, {2: True}, {1: 2, 2: 1}):
+            with self.subTest(data=data), self.assertRaises(zcbor.CddlValidationError):
+                types["packet"].validate_obj(data)
+
+    def test_shared_bits_controller(self):
+        types = zcbor.DataTranslator.from_cddl(cddl_string=self.cddl).my_types
+        for value in (1, 3):
+            types["shared"].validate_obj(value)
+        for value in (0, 2, 8, 10):
+            types["features"].validate_obj(value)
+        for name, value in (("shared", 2), ("features", 1), ("features", 4)):
+            with self.subTest(name=name, value=value), self.assertRaises(zcbor.CddlValidationError):
+                types[name].validate_obj(value)
+
+    def test_generated_names(self):
+        p_cddl = self.tempd / "choices.cddl"
+        p_cddl.write_text(self.cddl, encoding="utf-8")
+        self.popen_test(
+            ["zcbor", "code", "-c", p_cddl, "-t", "packet", "shared", "features", "-d", "-e"]
+            + ["--short-names", "--output-cmake", self.tempd / "choices.cmake"]
+        )
+        header = (self.tempd / "include" / "choices_types.h").read_text(encoding="utf-8")
+        self.assertIn("struct status result;", header)
+        self.assertIn("bool enabled_present;", header)
+        self.assertIn("status_success_c", header)
+        self.assertIn("struct shared_choice {", header)
+        self.assertIn("enum shared {", header)
+        self.assertIn("shared_first_c = 1,", header)
+        self.assertIn("shared_choice_first_c = 1,", header)
+        if cc := which("cc"):
+            self.popen_test(
+                [cc, "-std=c11", "-fsyntax-only", "-I", p_root / "include", "-I", self.tempd / "include"]
+                + [self.tempd / "src" / f"choices_{mode}.c" for mode in ("decode", "encode")]
+            )
 
 
 class TestEmptyGroupInMap(PopenTest, TempdTest):

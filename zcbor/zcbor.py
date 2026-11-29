@@ -10,6 +10,7 @@ from pprint import pformat, pprint
 from os import path, linesep, makedirs
 from collections import defaultdict, namedtuple
 from collections.abc import Hashable, Mapping
+from copy import deepcopy
 from typing import NamedTuple
 from enum import Enum
 from argparse import ArgumentParser, ArgumentTypeError, RawDescriptionHelpFormatter
@@ -174,7 +175,7 @@ class CddlParsingError(Exception):
 
 
 class _ParseState(Enum):
-    """Marker for a type in my_types or my_control_groups that is being parsed.
+    """Marker for a rule in my_types that is being parsed.
 
     Must not be a StrEnum or str subclass, since parse_type() treats str values as unparsed CDDL.
     """
@@ -538,6 +539,8 @@ class CddlParser:
         self.is_key = False
         # Whether self.key was set from a bareword ("foo:"), see set_key_or_label().
         self.bareword_key = False
+        self.is_group_union = False  # Distinguish group choices (//) from type choices (/).
+        self.is_group_enumeration = False  # A type choice made by projecting a group's values.
         # The element specified via.cbor or.cborseq(only for byte
         # strings).self.cbor is of the same class as self.
         self.cbor = None
@@ -585,26 +588,23 @@ class CddlParser:
         self.post_validate_control_group()
 
     def parse_type(self, name):
-        """Parse a member of my_types or my_control_groups, unless it has already been parsed.
+        """Parse a rule in my_types, unless it has already been parsed.
 
-        Replace the CDDL string value in my_types or my_control_groups with the parsed element.
-        Types are parsed in order, but a type whose value is needed while parsing another type (e.g.
-        as a range bound) is parsed then. While being parsed, its value is `_ParseState.BEING_PARSED`.
+        A rule needed by another rule (e.g. for a range bound or group enumeration) is parsed on
+        demand. Keep its group structure until every rule has been parsed.
         """
-        types = self.my_types if name in self.my_types else self.my_control_groups
-        kind = "type" if types is self.my_types else "control group"
-        cddl_string = types[name]
+        cddl_string = self.my_types[name]
         if cddl_string is _ParseState.BEING_PARSED:
             raise CddlParsingError(f"Circular reference: the value of {name} depends on itself.")
         if not isinstance(cddl_string, str):
             return
-        types[name] = _ParseState.BEING_PARSED
+        self.my_types[name] = _ParseState.BEING_PARSED
         try:
             parsed = self.prototype.parse_one(cddl_string, base_stem=name)
         except CddlParsingError as e:
-            e.zcbor_add_note(f"  while parsing {kind} {name}")
+            e.zcbor_add_note(f"  while parsing type {name}")
             raise
-        types[name] = parsed.flatten()[0] if types is self.my_types else parsed
+        self.my_types[name] = parsed
 
     @classmethod
     def from_cddl(cddl_class, *, cddl_string, prelude=True, **kwargs):
@@ -619,12 +619,8 @@ class CddlParser:
             prelude_string = PRELUDE_PATH.read_text(encoding="utf-8")
             prelude_names = cddl_class.get_types(prelude_string).keys()
             cddl_string += linesep + prelude_string
-        type_strings = cddl_class.get_types(cddl_string, prelude_names=prelude_names)
-
-        # Separate type_strings as keys in two dicts, one dict for strings that start with &( which
-        # are special control operators for .bits, and one dict for all the regular types.
-        my_types = {my_type: val for my_type, val in type_strings.items() if not val.startswith("&(")}
-        my_control_groups = {my_cg: val for my_cg, val in type_strings.items() if val.startswith("&(")}
+        my_types = cddl_class.get_types(cddl_string, prelude_names=prelude_names)
+        my_control_groups = {}
 
         # Template for parsing the types in my_types. All the parameters are passed on to the
         # instances created from this prototype, except for base_stem, which is overridden.
@@ -634,8 +630,22 @@ class CddlParser:
 
         # Parse the definitions, replacing the each string with a
         # CodeGenerator instance.
-        for my_type in type_strings:
+        for my_type in my_types:
             prototype.parse_type(my_type)
+
+        # .bits uses the alternatives as bit positions. Keep a separate view so singleton type
+        # choices can still flatten, and give each view its own names when generating C.
+        for name in list(my_control_groups):
+            enum = my_types.get(name)
+            if enum is None or not enum.is_group_enumeration:
+                del my_control_groups[name]
+                continue
+            group = enum.copy_for_choice(enum.base_stem)
+            group.type = "GROUP"
+            group._flatten()
+            my_control_groups[name] = group
+        for name, parsed in my_types.items():
+            my_types[name] = parsed.flatten()[0]
 
         counter(True)
 
@@ -983,13 +993,15 @@ class CddlParser:
         # The types whose values are being unpacked, for error notes.
         type_names = []
         try:
-            while value.type == "OTHER" or (value.type == "GROUP" and len(value.value) == 1):
+            while value.type == "OTHER" or (
+                (value.type == "GROUP" or value.is_group_enumeration) and len(value.value) == 1
+            ):
                 value.enforce_no_modifier(name, exceptions={"value"})
                 type_name = None
                 if value.type == "OTHER":
                     type_name = value.value
                     if type_name not in self.my_types:
-                        raise self.unknown_type_error(type_name, self.my_control_groups)
+                        raise self.unknown_type_error(type_name)
                     self.parse_type(type_name)
                     value = self.my_types[type_name]
                 else:
@@ -1413,6 +1425,91 @@ class CddlParser:
         if bits.type != "OTHER":
             raise CddlParsingError(".bits value must be a type reference.")
         self.bits = bits
+        self.my_control_groups.setdefault(bits.value, None)
+
+    def copy_for_choice(self, base_stem):
+        """Copy a parsed subtree without copying its shared parser context."""
+        shared = (self.prototype, self.my_types, self.my_control_groups)
+        copy = deepcopy(self, {id(obj): obj for obj in shared})
+
+        def set_stem(elem):
+            elem.base_stem = base_stem
+            elem.recurse(set_stem)
+
+        set_stem(copy)
+        return copy
+
+    def find_named_group(self, name, path, explicit=False):
+        if name in path:
+            chain = " -> ".join((*path, name))
+            raise CddlParsingError(f"Circular group reference: {chain}.")
+        if name not in self.my_types:
+            return None, path
+        self.parse_type(name)
+        rule = self.my_types[name]
+        path = (*path, name)
+        while (
+            not explicit
+            and rule.type == "GROUP"
+            and len(rule.value) == 1
+            and not (rule.label or rule.key or rule.quantifier or rule.tags)
+        ):
+            rule = rule.value[0]
+        if (
+            rule.label
+            or rule.key
+            or rule.quantifier
+            or (not rule.tags and (rule.type == "GROUP" or rule.is_group_union))
+        ):
+            return rule, path
+        if rule.type == "OTHER" and not rule.tags:
+            return self.find_named_group(rule.value, path, explicit)
+        return None, path
+
+    def group_choice_values(self, group, path=()):
+        """Use the group members' values and keep their labels."""
+        if (group.type == "GROUP" or group.is_group_union) and not (
+            group.label or group.key or group.tags
+        ):
+            for member in group.value:
+                yield from self.group_choice_values(member, path)
+            return
+        if group.type == "OTHER" and not group.tags:
+            target, target_path = self.find_named_group(group.value, path)
+            if target is not None:
+                if group.label or group.key:
+                    raise CddlParsingError(f"Group {group.value} cannot be used as a member value.")
+                yield from self.group_choice_values(target, target_path)
+                return
+
+        value = group.copy_for_choice(self.base_stem)
+        value.key = None
+        value.bareword_key = False
+        value.modifiers.pop("key", None)
+        value.quantifier = None
+        value.min_qty = value.max_qty = 1
+        value.modifiers.pop("quantifier", None)
+        yield value
+
+    def set_group_choice(self, operand):
+        path = ()
+        if isinstance(operand, str):
+            if operand not in self.my_types:
+                raise self.unknown_type_error(operand, "group")
+            group, path = self.find_named_group(operand, path, explicit=True)
+            if group is None:
+                raise CddlParsingError(f"& must reference a group, but {operand} is a type.")
+        else:
+            group = operand
+        choices = list(self.group_choice_values(group, path))
+        if not choices:
+            raise CddlParsingError("& requires a group with at least one member value.")
+        self.type_and_value("UNION", lambda: choices)
+        self.is_group_enumeration = True
+
+    def set_group_union(self, instr):
+        self.type_and_value("UNION", lambda: self.parse(instr, delimited(r"(//|\Z)", named="inside")))
+        self.is_group_union = True
 
     def set_key(self, keystr):
         """Set the self.key of this element. For use during CDDL parsing."""
@@ -1426,6 +1523,8 @@ class CddlParser:
         self.key = key
         key.is_key = True
         self.add_modifier("key")
+        if key.is_group_enumeration and len(key.value) == 1 and self.label is None:
+            self.label = key.value[0].label
 
     def set_key_or_label(self, key_or_label):
         """Set the self.label OR self.key of this element.
@@ -1480,10 +1579,7 @@ class CddlParser:
             (
                 # Union (//)
                 delimited(r"//.+"),
-                lambda m_self, s: m_self.type_and_value(
-                    "UNION",
-                    lambda: m_self.parse(s, delimited(r"(//|\Z)", named="inside")),
-                ),
+                self_type.set_group_union,
             ),
             (
                 # Group (,)
@@ -1507,13 +1603,14 @@ class CddlParser:
                     lambda: m_self.parse(s, delimited(r"(/|\Z)", named="inside")),
                 ),
             ),
-            # These 5 match contents enclosed by (), [], and {}, ' or ":
             (
                 rbracket,
                 lambda m_self, s: m_self.type_and_value(
                     "LIST", lambda: m_self.bareword_keys_to_labels(m_self.parse_members(s))
                 ),
             ),
+            (rf"&\s*{rparen}", lambda m_self, s: m_self.set_group_choice(m_self.parse_one(f"({s})"))),
+            (r"&\s*(?P<item>\$?\$?[^\W\d][\w-]*)", self_type.set_group_choice),
             (rparen, lambda m_self, s: m_self.type_and_value("GROUP", lambda: m_self.parse_members(s))),
             (rcurly, lambda m_self, s: m_self.type_and_value("MAP", lambda: m_self.parse_members(s))),
             (rquote, lambda m_self, s: m_self.type_and_value("BSTR", lambda: s)),
@@ -1626,13 +1723,8 @@ class CddlParser:
         return True, ""
 
     @classmethod
-    def unknown_type_error(cls, name, my_control_groups, kind="type"):
+    def unknown_type_error(cls, name, kind="type"):
         """Return an error for a reference to a type name that is not in my_types."""
-        if name in my_control_groups:
-            return CddlParsingError(
-                f"{name} is a choice from group (&(...)), which zcbor only supports with .bits, "
-                "not as a type."
-            )
         msg = f"Unknown {kind}: {name}"
         if name in cls.get_types(PRELUDE_PATH.read_text(encoding="utf-8")):
             msg += (
@@ -1659,7 +1751,7 @@ class CddlParser:
         This is recursive, so it checks all its children + key + cbor + control operator values.
         """
         if self.type == "OTHER" and self.value not in self.my_types:
-            raise self.unknown_type_error(self.value, self.my_control_groups)
+            raise self.unknown_type_error(self.value)
         if self.bits is not None and self.bits.value not in self.my_control_groups:
             bits_name = self.bits.value
             if bits_name in self.my_types:
@@ -1795,7 +1887,7 @@ class CddlParser:
         value.cddl_str = instr.strip()
 
         try:
-            remainder = value.get_value(instr.strip().lstrip("&"))
+            remainder = value.get_value(instr.strip())
             if remainder != "":
                 raise CddlParsingError(f"Extra characters found: '{remainder}'")
         except CddlParsingError as e:
@@ -2610,11 +2702,11 @@ class CodeGenerator(CddlXcoder):
         cddl_res = super(CodeGenerator, cddl_class).from_cddl(mode=mode, **kwargs)
         for entry in kwargs["entry_type_names"]:
             if entry not in cddl_res.my_types:
-                raise cddl_class.unknown_type_error(entry, cddl_res.my_control_groups, "entry type")
+                raise cddl_class.unknown_type_error(entry, "entry type")
         return cddl_res
 
     def post_process(self):
-        self.set_id_prefix()
+        self.set_id_prefix(choice_suffix=self.enumeration_choice_suffix())
         super().post_process()
 
     def post_process_control_group(self):
@@ -2640,14 +2732,14 @@ class CodeGenerator(CddlXcoder):
             return f"{self.base_stem}_{raw_name}"
         return raw_name
 
-    def set_id_prefix(self, id_prefix=""):
+    def set_id_prefix(self, id_prefix="", choice_suffix=""):
         self.id_prefix = id_prefix
         if self.type in ["LIST", "MAP", "GROUP", "UNION"]:
             for child in self.value:
                 if child.single_func_impl_condition():
-                    child.set_id_prefix(self.generate_base_name())
+                    child.set_id_prefix(self.generate_base_name() + choice_suffix)
                 else:
-                    child.set_id_prefix(self.child_base_id())
+                    child.set_id_prefix(self.child_base_id() + choice_suffix)
         if self.cbor:
             self.cbor.set_id_prefix(self.child_base_id())
         if self.key:
@@ -3015,7 +3107,15 @@ class CodeGenerator(CddlXcoder):
 
     def raw_type_name(self):
         """Base name if this element needs to declare a type."""
-        return "struct %s" % self.var_func_name(with_prefix=True)
+        return f"struct {self.var_func_name(with_prefix=True)}{self.enumeration_choice_suffix()}"
+
+    def enumeration_choice_suffix(self):
+        # C shares the enum and struct tag namespace.
+        if self.is_group_enumeration and any(
+            self is self.my_types[name] for name in self.my_control_groups
+        ):
+            return "_choice"
+        return ""
 
     def enum_type_name(self):
         return "enum %s" % self.var_func_name(with_prefix=True)
@@ -5250,9 +5350,7 @@ def parse_cddl(args):
             default_max_qty=args.default_max_qty,
         )
         if args.entry_type not in cddl_res.my_types:
-            raise DataTranslator.unknown_type_error(
-                args.entry_type, cddl_res.my_control_groups, "entry type"
-            )
+            raise DataTranslator.unknown_type_error(args.entry_type, "entry type")
     except CddlParsingError as e:
         print(format_parsing_error(e))
         sys.exit(1)
