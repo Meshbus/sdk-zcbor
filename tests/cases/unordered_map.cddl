@@ -151,3 +151,16 @@ UnorderedMap18 = {
 }
 
 map18_bad = (((6 => uint) // (1 => uint, 3 => tstr)), ? 5 => uint)
+
+UnorderedMap19 = {
+	map19_mode_key => map19_mode,
+	map19_offset_key => -720..840,
+	? map19_count_key => 0..999999,
+	? map19_enabled_key => bool,
+}
+
+map19_mode_key = 1
+map19_offset_key = 2
+map19_count_key = 3
+map19_enabled_key = 4
+map19_mode = 0 / 1

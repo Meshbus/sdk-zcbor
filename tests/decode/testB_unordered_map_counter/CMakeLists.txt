@@ -21,6 +21,7 @@ set(py_command
   --output-cmake ${PROJECT_BINARY_DIR}/unordered_map_counter.cmake
   -t
   UnorderedMap16
+  UnorderedMap19
   -d
   ${bit_arg}
   --unordered-maps
