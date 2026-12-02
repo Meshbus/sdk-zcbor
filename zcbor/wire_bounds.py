@@ -19,6 +19,14 @@ def _head_size(argument):
 
 
 def payload_bound(node, rules, *, input_budget):
+    # Generated C codecs pass tag numbers to zcbor_tag_put/expect as uint32_t.
+    if any(tag > 0xFFFFFFFF for tag in node.tags):
+        raise ValueError(f"CBOR tag exceeds uint32: {node}")
+    tag_size = 9 * len(node.tags) if input_budget else sum(_head_size(tag) for tag in node.tags)
+    return tag_size + _value_bound(node, rules, input_budget=input_budget)
+
+
+def _value_bound(node, rules, *, input_budget):
     # Non-preferred integer and length arguments can occupy a full uint64.
     def head(argument):
         return 9 if input_budget else _head_size(argument)
@@ -26,7 +34,7 @@ def payload_bound(node, rules, *, input_budget):
     def bound(child):
         return payload_bound(child, rules, input_budget=input_budget)
 
-    if node.tags or node.cbor or node.bits:
+    if node.cbor or node.bits:
         raise ValueError(f"unsupported CBOR size control: {node}")
     kind = node.type
     if kind == "OTHER":

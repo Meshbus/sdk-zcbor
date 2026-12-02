@@ -19,6 +19,15 @@ export class CDDLCodecError extends Error {
     override readonly name = "CDDLCodecError";
 }
 
+// The intrinsic getter checks the typed-array brand across realms without trusting a user tag.
+const typedArrayTag = Object.getOwnPropertyDescriptor(
+    Object.getPrototypeOf(Uint8Array.prototype), Symbol.toStringTag,
+)?.get;
+
+function isUint8Array(value: unknown): value is Uint8Array {
+    return typedArrayTag?.call(value) === "Uint8Array";
+}
+
 // Check framing before handing the bytes to the library's recursive AST decoder.
 function checkFrame(bytes: Uint8Array, maxDepth: number): void {
     // A synthetic root expects one item. A negative count marks an indefinite container.
@@ -88,7 +97,10 @@ function checkFrame(bytes: Uint8Array, maxDepth: number): void {
 function decodeFrame<T>(
     bytes: Uint8Array, maxBytes: number, maxDepth: number, read: (item: CborItem) => T,
 ): T {
-    if (!(bytes instanceof Uint8Array) || bytes.length > maxBytes) {
+    if (!isUint8Array(bytes)) {
+        throw new CDDLCodecError("Expected a Uint8Array");
+    }
+    if (bytes.length > maxBytes) {
         throw new CDDLCodecError("CBOR frame exceeds the schema size");
     }
     const input = new Uint8Array(bytes);
@@ -216,7 +228,7 @@ function readBytes(
 function writeBytes(
     value: unknown, min: number, max: number, sizes?: ReadonlyArray<readonly [number, number]>,
 ): CborByteString {
-    if (!(value instanceof Uint8Array)) {
+    if (!isUint8Array(value)) {
         throw new CDDLCodecError("Expected a Uint8Array");
     }
     checkByteStringLength(value.length, min, max, sizes);
@@ -321,6 +333,25 @@ function readRequired(fields: ReadonlyMap<bigint, CborItem>, key: bigint): CborI
     return item;
 }
 
+function hasModelProperty(value: object, key: string): boolean {
+    if (!Object.hasOwn(Object.prototype, key)) {
+        return key in value;
+    }
+    if (Object.hasOwn(value, key)) {
+        return true;
+    }
+    // Do not mistake implicit methods such as toString or constructor for CDDL fields.
+    let prototype: object | null = Object.getPrototypeOf(value);
+    while (prototype !== null) {
+        const descriptor = Object.getOwnPropertyDescriptor(prototype, key);
+        if (descriptor !== undefined) {
+            return typeof descriptor.value !== "function";
+        }
+        prototype = Object.getPrototypeOf(prototype);
+    }
+    return false;
+}
+
 function checkObject(value: unknown, known: readonly string[], required: readonly string[]): void {
     if (typeof value !== "object" || value === null || Array.isArray(value)) {
         throw new CDDLCodecError("Expected a model object");
@@ -331,7 +362,7 @@ function checkObject(value: unknown, known: readonly string[], required: readonl
         }
     }
     for (const key of required) {
-        if (!Object.hasOwn(value, key)) {
+        if (!hasModelProperty(value, key)) {
             throw new CDDLCodecError(`Missing model property ${key}`);
         }
     }

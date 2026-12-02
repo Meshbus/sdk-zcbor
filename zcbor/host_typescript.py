@@ -91,7 +91,8 @@ class _Renderer:
         runtime_names = re.findall(r"^(?:export )?(?:class|const|function) (\w+)", runtime, re.MULTILINE)
         implicit_names = [
             "Array", "BigInt", "Boolean", "CBOR", "Error", "Map", "Math", "Number", "Object",
-            "ReadonlyArray", "ReadonlyMap", "String", "TextDecoder", "TextEncoder", "Uint8Array", "FloatPrecision",
+            "ReadonlyArray", "ReadonlyMap", "String", "Symbol", "TextDecoder", "TextEncoder", "Uint8Array",
+            "FloatPrecision",
             "CborArray", "CborByteString", "CborFloat", "CborItem", "CborMap", "CborNint",
             "CborSimple", "CborTextString", "CborUint",
         ]
@@ -274,7 +275,7 @@ class _Renderer:
             kind = field["type"]
             if field["optional"]:
                 write.extend([
-                    f"if (Object.hasOwn(value, {json.dumps(prop)})) {{",
+                    f"if (hasModelProperty(value, {json.dumps(prop)})) {{",
                     f"    const member = value.{prop};",
                     "    if (member !== undefined) {",
                     f"        fields.push([new CborUint({key}n), {self.write(kind, 'member')}]);",

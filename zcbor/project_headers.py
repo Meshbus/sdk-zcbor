@@ -9,10 +9,10 @@ from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 
 if __package__:
-    from .project_layout import configure_types, generator
+    from .project_layout import configure_types, generator, identifier
     from .wire_bounds import UnboundedPayload, payload_bound
 else:
-    from project_layout import configure_types, generator
+    from project_layout import configure_types, generator, identifier
     from wire_bounds import UnboundedPayload, payload_bound
 
 
@@ -114,7 +114,7 @@ def _write_headers(renderer, modes, rules, rule_files, files, entries, bounds, o
         if value_type and value_type.startswith(
             (config.prefix + "cbor_bstr_", config.prefix + "cbor_tstr_")
         ):
-            alias = config.prefix + name.replace("-", "_")
+            alias = identifier(config.prefix + name.replace("-", "_"))
             bodies[rule_files[name]].append(f"typedef {value_type} {alias};")
 
     for direction in modes:
@@ -147,14 +147,8 @@ def _write_headers(renderer, modes, rules, rule_files, files, entries, bounds, o
         )
 
 
-def generate_codecs(zcbor, schemas, entries, out: Path, config, compact=False):
+def generate_codecs(zcbor, source, rule_files, files, entries, out: Path, config, compact=False):
     modes = ["decode", "encode"]
-    files = {schema.stem: schema.read_text(encoding="utf-8") for schema in schemas}
-    rule_files = {}
-    for name, source in files.items():
-        for rule in zcbor.CddlParser.get_types(source):
-            rule_files.setdefault(rule, name)
-    source = "\n".join(files.values())
     qty = zcbor.defaults["default_max_qty"]
     qty_define = config.prefix.upper() + "CBOR_DEFAULT_MAX_QTY"
     codegen = generator(zcbor, config)

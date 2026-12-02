@@ -6,10 +6,27 @@
 from dataclasses import dataclass
 import re
 
+if __package__:
+    from .zcbor import c_keywords, c_keywords_underscore
+else:
+    from zcbor import c_keywords, c_keywords_underscore
 
-def identifier(value):
+_RESERVED_IDENTIFIERS = frozenset(c_keywords + c_keywords_underscore).union(
+    """
+    and and_eq asm bitand bitor catch char8_t char16_t char32_t class compl concept
+    const_cast consteval constinit co_await co_return co_yield decltype delete dynamic_cast
+    explicit export friend mutable namespace new noexcept not not_eq operator or or_eq
+    private protected public reinterpret_cast requires static_cast template this throw try
+    typeid typename using virtual wchar_t xor xor_eq
+    """.split()
+)
+
+
+def identifier(value, *, fragment=False):
     if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", value):
         raise ValueError(f"invalid C identifier: {value!r}")
+    if not fragment and value in _RESERVED_IDENTIFIERS:
+        raise ValueError(f"reserved C/C++ identifier: {value!r}")
     return value
 
 
@@ -73,8 +90,8 @@ def generator(zcbor, config):
             _, name = tag.split(" ", 1)
             for start, prefix in config.tag_prefixes.items():
                 if name.startswith(start):
-                    return "struct " + prefix + name
-            return "struct " + config.prefix + name
+                    return "struct " + identifier(prefix + name)
+            return "struct " + identifier(config.prefix + name)
 
         def multi_val_condition(self):
             return self.named_map or super().multi_val_condition()
@@ -93,8 +110,6 @@ def generator(zcbor, config):
             )
 
         def uses_custom_storage(self):
-            if isinstance(self.owned, IntegerChoice):
-                return len({v for _, v in self.owned.choices}) != self.max_value - self.min_value + 1
             return self.owned is not None
 
         def compact_inline_string_ranges(self):

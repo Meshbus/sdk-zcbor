@@ -86,6 +86,118 @@ def build_roundtrip(generated, stem, canonical):
 
 @skipUnless(which("cc"), "a host C compiler is required")
 class TestCompactValues(TestCase):
+    def test_storage_helpers_follow_selected_codec_calls(self):
+        with TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            config = work / "project.toml"
+            config.write_text('prefix = "sample_"\ncodec = "sample"\npublic = ["entry"]\n')
+            (work / "values.cddl").write_text(
+                'entry = {&(direct: 1) => bstr .size 4, &(deep: 2) => nested}\n'
+                'nested = [0*2 item: inner]\n'
+                'inner = [blob: bstr .size 2, "cbor_bstr_5_5_encode(", "cbor_bstr_5_5_decode("]\n'
+                'unused = bstr .size 5\n'
+            )
+            items = [[b"xy", "cbor_bstr_5_5_encode(", "cbor_bstr_5_5_decode("]]
+            good = ", ".join(map(str, cbor2.dumps({1: b"abcd", 2: items})))
+            bad = ", ".join(map(str, cbor2.dumps({1: b"abc", 2: items})))
+            probe = work / "probe.c"
+            probe.write_text(f"""
+#include <assert.h>
+#include <string.h>
+#include "values.cbor.h"
+#include "zcbor_common.h"
+
+_Static_assert(sizeof(((sample_cbor_bstr_5 *)0)->bytes) == 5, "bounded storage type");
+
+int main(void)
+{{
+    const uint8_t good[] = {{{good}}};
+    const uint8_t bad[] = {{{bad}}};
+    uint8_t output[sizeof(good)];
+    sample_entry value = {{0}};
+    size_t used;
+
+    assert(cbor_decode_entry(good, sizeof(good), &value, &used) == 0);
+    assert(used == sizeof(good) && value.deep.item_count == 1);
+    assert(value.deep.item[0].blob.size == 2);
+    assert(cbor_encode_entry(output, sizeof(output), &value, &used) == 0);
+    assert(used == sizeof(good) && memcmp(output, good, used) == 0);
+    value.direct.size--;
+    assert(cbor_encode_entry(output, sizeof(output), &value, NULL) == ZCBOR_ERR_WRONG_RANGE);
+    assert(cbor_decode_entry(bad, sizeof(bad), &value, NULL) == ZCBOR_ERR_WRONG_RANGE);
+}}
+""")
+            headers = []
+            for compact in (False, True):
+                with self.subTest(compact=compact):
+                    out = work / str(compact)
+                    subprocess.run([
+                        sys.executable, "-B", ROOT / "zcbor/zcbor.py", "project", "--config", config,
+                        "--schema-dir", work, "--output-dir", out,
+                        *(["--compact-maps"] if compact else []),
+                    ], check=True)
+                    headers.append({file.name: file.read_bytes() for file in out.glob("*.h")})
+                    binary = out / "probe"
+                    subprocess.run([
+                        "cc", "-std=c11", "-DZCBOR_CANONICAL", "-DZCBOR_MAP_SMART_SEARCH",
+                        "-I", ROOT / "include", "-I", out, probe,
+                        *sorted(out.glob("*.c")), *sorted((ROOT / "src").glob("*.c")), "-o", binary,
+                    ], check=True)
+                    subprocess.run([binary], check=True)
+                    for mode in ("encode", "decode"):
+                        source = (out / f"sample_{mode}.c").read_text()
+                        helpers = set(re.findall(r"static inline bool (\w+)\(", source))
+                        expected = {f"cbor_bstr_2_2_{mode}"}
+                        if not compact:
+                            expected.add(f"cbor_bstr_4_4_{mode}")
+                        self.assertEqual(helpers, expected)
+            self.assertEqual(headers[0], headers[1])
+
+    def test_project_enums_share_wire_and_value_validation(self):
+        with TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            (directory / "entry.cddl").write_text(
+                "declared-zero = 0\n"
+                "declared-one = 1\n"
+                "named-choice = &(named-zero: 0, named-one: 1)\n"
+                "entry = {&(declared: 1) => 0..1, &(named: 2) => named-choice}\n"
+            )
+            config = directory / "project.toml"
+            config.write_text(
+                'prefix = "sample_"\ncodec = "entry"\npublic = ["entry"]\n'
+                '[layout.entry.fields]\n'
+                'declared = {enum = "sample_declared", literals = "declared-"}\n'
+            )
+            for compact in (False, True):
+                out = directory / str(compact)
+                subprocess.run([
+                    sys.executable, ROOT / "zcbor/zcbor.py", "project", "--config", config,
+                    "--schema-dir", directory, "--output-dir", out,
+                    *(["--compact-maps"] if compact else []),
+                ], check=True)
+                for flag, size in (("-fshort-enums", 1), ("-fno-short-enums", 4)):
+                    with self.subTest(compact=compact, enum_flag=flag):
+                        exe = out / "enum_probe"
+                        subprocess.run([
+                            "cc", "-std=c11", flag, f"-DEXPECTED_ENUM_SIZE={size}",
+                            "-DZCBOR_MAP_SMART_SEARCH", "-I", ROOT / "include", "-I", out,
+                            Path(__file__).with_name("project_enum.c"),
+                            *sorted(out.glob("*.c")), *sorted((ROOT / "src").glob("*.c")),
+                            "-o", exe,
+                        ], check=True)
+                        subprocess.run([exe], check=True)
+
+    def test_reversed_repeat_bounds_are_rejected_before_decoding(self):
+        with TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "repeat_bounds"
+            subprocess.run([
+                "cc", "-std=c11", "-DZCBOR_STOP_ON_ERROR", "-I", ROOT / "include",
+                Path(__file__).with_name("repeat_bounds.c"),
+                ROOT / "src/zcbor_decode.c", ROOT / "src/zcbor_common.c", ROOT / "src/zcbor_print.c",
+                "-o", exe,
+            ], check=True)
+            subprocess.run([exe], check=True)
+
     def test_public_member_layout_in_both_directions(self):
         api = run_path(str(ROOT / "zcbor/zcbor.py"))
         modes = ["encode", "decode"]

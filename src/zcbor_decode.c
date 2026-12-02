@@ -1926,6 +1926,7 @@ static bool multi_decode_backup(size_t min_decode,
 	ZCBOR_PRINT_FUNC_NAME();
 	ZCBOR_CHECK_NULL(state);
 	ZCBOR_CHECK_ERROR();
+	ZCBOR_ERR_IF(min_decode > max_decode, ZCBOR_ERR_WRONG_RANGE);
 
 	for (size_t i = 0; i < max_decode; i++) {
 		uint8_t const *payload_bak = NULL;
@@ -2011,7 +2012,6 @@ bool zcbor_multi_decode_uint16(size_t min_decode, size_t max_decode, uint16_t *n
 	size_t count;
 
 	ZCBOR_CHECK_NULL(state);
-	ZCBOR_CHECK_ERROR();
 	ZCBOR_ERR_IF(max_decode > UINT16_MAX, ZCBOR_ERR_WRONG_RANGE);
 	if (!multi_decode_backup(min_decode, max_decode, &count, decoder,
 			state, result, result_len, backup)) {
@@ -2104,9 +2104,9 @@ bool zcbor_compact_map_decode_with_values(zcbor_state_t *state, void *result,
 		}
 	}
 	while (!zcbor_array_at_end(state)) {
-		uint32_t key;
+		uint64_t key;
 
-		if (!zcbor_uint32_decode(state, &key)) {
+		if (!zcbor_uint64_decode(state, &key)) {
 			goto fail;
 		}
 		size_t i = 0;

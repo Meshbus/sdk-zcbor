@@ -350,7 +350,8 @@ bool zcbor_any_skip(zcbor_state_t *state, void *unused);
  * @ref map_search_elem_state docs for more information.
  *
  * @param[in]  min_decode    The minimum acceptable number of elements.
- * @param[in]  max_decode    The maximum acceptable number of elements.
+ * @param[in]  max_decode    The maximum acceptable number of elements. If less than
+ *                           @p min_decode, decoding fails before consuming input.
  * @param[out] num_decode    The actual number of elements decoded.
  * @param[in]  decoder       The decoder function to call under the hood. This
  *                           function will be called with the provided arguments
@@ -380,7 +381,8 @@ bool zcbor_multi_decode_w_backup(size_t min_decode, size_t max_decode, size_t *n
 		size_t result_len);
 
 /** Decode a bounded repetition into an owning C value with a 16-bit count.
- * The bounds must fit uint16_t. Commit the count only on success.
+ * The bounds must fit uint16_t and satisfy min_decode <= max_decode.
+ * Commit the count only on success.
  */
 bool zcbor_multi_decode_uint16(size_t min_decode, size_t max_decode, uint16_t *num_decode,
 		zcbor_decoder_t decoder, zcbor_state_t *state, void *result,

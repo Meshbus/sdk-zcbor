@@ -828,13 +828,6 @@ bool zcbor_inline_length_valid(size_t length, const struct zcbor_compact_range *
 }
 
 
-bool zcbor_compact_length_valid(size_t length, const struct zcbor_compact_range *ranges,
-		uint8_t count)
-{
-	return zcbor_inline_length_valid(length, ranges, count);
-}
-
-
 /* NUL-terminated C text can store only NUL-free UTF-8. */
 bool zcbor_compact_text_valid(const uint8_t *text, size_t length)
 {

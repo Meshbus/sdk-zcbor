@@ -1,7 +1,6 @@
 # SPDX-FileCopyrightText: FoBE Studio
 # SPDX-License-Identifier: Apache-2.0
 
-import json
 from pathlib import Path
 import re
 import subprocess
@@ -60,6 +59,26 @@ class SchemaHeaderTests(unittest.TestCase):
                     text=True,
                     check=True,
                 )
+
+    def test_tagged_payload_bounds(self):
+        with TemporaryDirectory() as directory:
+            work = Path(directory)
+            (work / "project.toml").write_text('public = ["record", "outer"]\n')
+            schema = work / "tags.cddl"
+            schema.write_text("record = #6.23(bstr .size 8)\nouter = #6.256(record)\n")
+            command = self.project_command(work)
+            subprocess.run(command, check=True)
+            public_header = work / "out/tags.cbor.h"
+            header = public_header.read_text()
+            for rule, encoded, incoming in [("RECORD", 10, 26), ("OUTER", 13, 35)]:
+                self.assertIn(f"#define ZCBOR_{rule}_ENCODED_MAX {encoded}U", header)
+                self.assertIn(f"#define ZCBOR_{rule}_INPUT_MAX {incoming}U", header)
+
+            schema.write_text(schema.read_text().replace("#6.256(", "#6.4294967296("))
+            result = subprocess.run(command, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("CBOR tag exceeds uint32", result.stderr)
+            self.assertEqual(public_header.read_text(), header)
 
     def test_schema_edit_updates_both_public_bounds(self):
         with TemporaryDirectory() as directory:
@@ -165,48 +184,19 @@ class SchemaHeaderTests(unittest.TestCase):
             """,
             )
 
-    def test_public_dependency_closure_and_smp_exports(self):
+    def test_public_dependency_closure(self):
         with TemporaryDirectory() as directory:
             work = Path(directory)
             config = work / "project.toml"
             config.write_text('public = ["report"]\nprefix = "app_"')
             (work / "public.cddl").write_text("report = {&(item: 1) => item}\n")
             (work / "types.cddl").write_text("item = {&(enabled: 1) => bool, &(count: 2) => uint}\n")
-            service = work / "service.cddl"
-            routes = (
-                "demo-mgmt-group-id = 0x0102\n"
-                "demo-mgmt-commands = [status: [id: 3, read: [request: report, response: report]]]"
-            )
-            service.write_text(routes)
+            (work / "extra.cddl").write_text("extra = [value: uint]\n")
             out = work / "out"
-            command = [
-                sys.executable,
-                MODULE / "zcbor/zcbor.py",
-                "project",
-                "--config",
-                config,
-                "--schema-dir",
-                work,
-                "--output-dir",
-                out,
-            ]
-            subprocess.run([*command, "--smp", "--compact-maps"], check=True)
-            smp = (out / "smp_routes.h").read_text()
-            model = json.loads(subprocess.check_output([*command, "--smp", "--host-model"]))
-            (route,) = model["routes"]
-            self.assertEqual(set(model["types"]), {"report", "item"})
-            self.assertIn(f"APP_SMP_DEMO_GROUP {route['group_id']:#06x}U", smp)
-            self.assertIn(f"APP_SMP_DEMO_STATUS {route['command_id']}U", smp)
-            self.assertEqual(
-                (route["op"], route["request"], route["response"]), ("read", "report", "report")
-            )
-            service.write_text(routes.replace("id: 3", "id: 256"))
-            for flags in (["--smp"], ["--smp", "--host-model"]):
-                result = subprocess.run([*command, *flags], capture_output=True, text=True)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn("command ID", result.stderr)
-            self.assertEqual(smp, (out / "smp_routes.h").read_text())
-            service.write_text(routes)
+            command = self.project_command(work)
+            subprocess.run([*command, "--compact-maps", "--add-entry", "extra"], check=True)
+            self.assertTrue((out / "extra.cbor.h").is_file())
+            self.assertTrue((out / "codec_tables.c").is_file())
             subprocess.run([*command, "--public-headers"], check=True)
             self.assertEqual(
                 {p.name for p in out.iterdir()}, {"public.cbor.h", "common.cbor.h", "types.cbor.h"}
@@ -218,6 +208,111 @@ class SchemaHeaderTests(unittest.TestCase):
             result = subprocess.run(command, capture_output=True, text=True)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("report.typo", result.stderr)
+
+    def project_command(self, work):
+        return [
+            sys.executable,
+            MODULE / "zcbor/zcbor.py",
+            "project",
+            "--config",
+            work / "project.toml",
+            "--schema-dir",
+            work,
+            "--output-dir",
+            work / "out",
+        ]
+
+    def test_extended_public_rule_belongs_to_its_base_schema(self):
+        for base, extension in (
+            ("record = 1 / 2", "record /= payload"),
+            ("record = (enabled: bool)", "record //= (data: payload)"),
+        ):
+            for base_stem, extension_stem in (("a", "b"), ("b", "a")):
+                with (
+                    self.subTest(extension=extension, base_stem=base_stem),
+                    TemporaryDirectory() as directory,
+                ):
+                    work = Path(directory)
+                    out = work / "out"
+                    (work / "project.toml").write_text('public = ["record"]\n')
+                    (work / f"{base_stem}.cddl").write_text(base + "\n")
+                    (work / f"{extension_stem}.cddl").write_text(extension + "\n")
+                    (work / "values.cddl").write_text("payload = [valid: bool, sequence: uint]\n")
+                    command = self.project_command(work)
+                    header = f"{base_stem}.cbor.h"
+                    expected = {header, "common.cbor.h", "values.cbor.h"}
+                    listing = subprocess.check_output([*command, "--list-public-headers"], text=True)
+                    self.assertEqual(set(listing.strip().split(";")), expected)
+                    subprocess.run([*command, "--public-headers"], check=True)
+                    self.assertEqual({p.name for p in out.iterdir()}, expected)
+                    exported = {name: (out / name).read_bytes() for name in expected}
+                    self.assertIn(b"#define ZCBOR_RECORD_ENCODED_MAX", exported[header])
+                    self.compile_caller(
+                        out,
+                        header,
+                        """
+                        int consume(const uint8_t *p, size_t n, zcbor_record *value) {
+                            return cbor_decode_record(p, n, value, NULL);
+                        }
+                        """,
+                    )
+
+                    subprocess.run(command, check=True)
+                    self.assertEqual({name: (out / name).read_bytes() for name in expected}, exported)
+                    self.assertNotIn(
+                        b"cbor_decode_record", (out / f"{extension_stem}.cbor.h").read_bytes()
+                    )
+
+    def test_configured_c_identifiers_reject_keywords(self):
+        with TemporaryDirectory() as directory:
+            work = Path(directory)
+            config = work / "project.toml"
+            (work / "record.cddl").write_text(
+                "record = {? &(flag: 1) => bool, &(number: 2) => 0..1}\n"
+                "choice-off = 0\nchoice-on = 1\n"
+            )
+            for keyword, layout in (
+                ("while", '[layout.record.fields]\nflag = { name = "while" }'),
+                ("class", '[layout.record.fields]\nflag = { presence = "class" }'),
+                ("_Atomic", '[layout.record]\ntag = "_Atomic"'),
+                ("and", '[layout.record.fields]\nnumber = { enum = "and", literals = "choice-" }'),
+            ):
+                with self.subTest(keyword=keyword):
+                    config.write_text('public = ["record"]\n' + layout)
+                    result = subprocess.run(self.project_command(work), capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 2)
+                    self.assertIn(f"reserved C/C++ identifier: {keyword!r}", result.stderr)
+                    self.assertEqual(list((work / "out").iterdir()), [])
+
+            config.write_text(
+                'public = ["record"]\nprefix = "struct"\nguard_prefix = "enum"\ncodec = "switch"\n'
+                'tag_prefixes = { record = "while" }\n'
+                '[layout.record]\noptional_presence_prefix = "class"\n'
+                '[layout.record.fields]\nnumber = { name = "atomic_int" }\n'
+            )
+            subprocess.run(self.project_command(work), check=True)
+            self.compile_caller(
+                work / "out",
+                "switch_types.h",
+                "bool present(whilerecord *record) { return record->classflag && record->atomic_int; }",
+            )
+
+    def test_composed_c_identifiers_reject_keywords(self):
+        with TemporaryDirectory() as directory:
+            work = Path(directory)
+            config = work / "project.toml"
+            schema = work / "test.cddl"
+            for definition, settings in (
+                ("[flag: bool, value: uint]", 'tag_prefixes = { ile = "wh" }'),
+                ("bstr .size 8", 'prefix = "wh"'),
+                ('{? &(ile: 1) => bool}', '[layout.ile]\noptional_presence_prefix = "wh"'),
+            ):
+                with self.subTest(definition=definition):
+                    schema.write_text(f"ile = {definition}\n")
+                    config.write_text('public = ["ile"]\n' + settings)
+                    result = subprocess.run(self.project_command(work), capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 2)
+                    self.assertIn("reserved C/C++ identifier: 'while'", result.stderr)
 
 
 if __name__ == "__main__":

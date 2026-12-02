@@ -61,8 +61,6 @@ int zcbor_entry_function_result(zcbor_state_t *states, bool ret,
 		const uint8_t *payload, size_t payload_len, size_t *payload_len_out);
 bool zcbor_compact_in_range(const void *data, uint8_t kind_size,
 		const struct zcbor_compact_range *range);
-bool zcbor_compact_length_valid(size_t length, const struct zcbor_compact_range *ranges,
-		uint8_t count);
 bool zcbor_inline_length_valid(size_t length, const struct zcbor_compact_range *ranges,
 		size_t count);
 /* Sorted inclusive ranges bound the inline buffer. For text, capacity also

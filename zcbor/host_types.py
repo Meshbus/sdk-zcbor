@@ -16,8 +16,11 @@ def camel_identifier(label, language, *, upper=False):
 
 
 def require_unique(values):
-    if len(set(values)) != len(values):
-        raise ValueError("identifiers or wire values collide")
+    seen = set()
+    for value in values:
+        if value in seen:
+            raise ValueError(f"identifiers or wire values collide: {value!r}")
+        seen.add(value)
 
 
 def rule_references(node):

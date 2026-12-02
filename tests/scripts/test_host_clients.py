@@ -2,7 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
+import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -116,8 +118,6 @@ record = {{
             capture_output=True, text=True, check=True,
         )
         self.assertEqual(json.loads(result.stdout), {
-            "version": None,
-            "routes": [],
             "types": {"record": {"kind": "map", "fields": [
                 {"name": "count", "key": 1, "optional": True,
                  "type": {"kind": "integer", "min": 0, "max": str(UINT64_MAX)}},
@@ -138,15 +138,71 @@ record = {{
         self.assertIn("readonly [_class: boolean, trackingFlags: number]", generated)
 
     def test_typescript_models_cannot_shadow_runtime_globals(self):
+        for name in ("math", "symbol"):
+            with self.subTest(name=name):
+                self.schema.write_text(
+                    f"record = {{&(op: 1) => {name}, &(value: 2) => float32}}\n"
+                    f"{name} = &(sum: 0, difference: 1)\n",
+                    encoding="utf-8",
+                )
+                result = self.generate("typescript")
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("identifiers or wire values collide", result.stderr)
+                self.assertFalse((self.output / CLIENTS["typescript"]).exists())
+
+    def test_typescript_runtime_accepts_structural_models_and_cross_realm_bytes(self):
+        node = shutil.which("node")
+        node_modules = Path(os.environ.get("ZCBOR_TYPESCRIPT_NODE_MODULES", MODULE / "node_modules")).resolve()
+        compiler = os.environ.get("TSC") or shutil.which("tsc", path=os.pathsep.join([
+            str(node_modules / ".bin"), os.environ.get("PATH", ""),
+        ]))
+        if not node or not compiler or not (node_modules / "@cbortech/cbor/package.json").is_file():
+            self.skipTest("Node.js, TypeScript and @cbortech/cbor are required")
         self.schema.write_text(
-            "record = {&(op: 1) => math, &(value: 2) => float32}\n"
-            "math = &(sum: 0, difference: 1)\n",
+            """
+record = {
+    &(active: 1) => bool,
+    ? &(index: 2) => 0..255,
+    ? &(secret: 3) => (bstr .size 2),
+    ? &(to-string: 4) => bool,
+}
+""",
             encoding="utf-8",
         )
         result = self.generate("typescript")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        (self.output.parent / "node_modules").symlink_to(node_modules, target_is_directory=True)
+        (self.output.parent / "package.json").write_text('{"type":"module"}\n', encoding="utf-8")
+        fixture = Path(__file__).with_name("host_typescript.test.mjs")
+        shutil.copy(fixture, self.output)
+        subprocess.run(
+            [compiler, "--strict", "--exactOptionalPropertyTypes", "--target", "es2022",
+             "--module", "esnext", "--moduleResolution", "bundler", "--skipLibCheck", "models.ts"],
+            cwd=self.output, check=True,
+        )
+        result = subprocess.run(
+            [node, "--test", self.output / fixture.name],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_kotlin_companion_collision_preserves_previous_output(self):
+        self.schema.write_text(SCHEMA, encoding="utf-8")
+        result = self.generate("kotlin")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        model = self.output / CLIENTS["kotlin"]
+        previous = model.read_bytes()
+
+        self.schema.write_text(
+            "record = {&(item: 1) => companion}\n"
+            "companion = {&(value: 1) => bool}\n",
+            encoding="utf-8",
+        )
+        result = self.generate("kotlin")
         self.assertEqual(result.returncode, 2, result.stderr)
-        self.assertIn("identifiers or wire values collide", result.stderr)
-        self.assertFalse((self.output / CLIENTS["typescript"]).exists())
+        self.assertIn("identifiers or wire values collide: 'Companion'", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertEqual(model.read_bytes(), previous)
 
 
 if __name__ == "__main__":

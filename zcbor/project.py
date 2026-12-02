@@ -14,12 +14,10 @@ if __package__:
     from .project_headers import file_dependencies, generate_codecs, schema_header
     from .project_layout import identifier, valid_keys
     from .host_types import host_types
-    from .smp_routes import compile_routes, management_groups, read_rules, write_routes
 else:
     from project_headers import file_dependencies, generate_codecs, schema_header
     from project_layout import identifier, valid_keys
     from host_types import host_types
-    from smp_routes import compile_routes, management_groups, read_rules, write_routes
 
 
 @dataclass
@@ -48,14 +46,17 @@ class Project:
         for key in ("tag_prefixes", "layout"):
             if not isinstance(conf.get(key, {}), dict):
                 raise ValueError(f"{path}: {key} must be a table")
-        tags = {identifier(k): identifier(v) for k, v in conf.get("tag_prefixes", {}).items()}
+        tags = {
+            identifier(k, fragment=True): identifier(v, fragment=True)
+            for k, v in conf.get("tag_prefixes", {}).items()
+        }
         notice = conf.get("header_notice", "")
         if not isinstance(notice, str) or "*/" in notice:
             raise ValueError(f"{path}: invalid C header notice")
         return cls(
-            identifier(conf.get("prefix", "zcbor_")),
-            identifier(conf.get("guard_prefix", "ZCBOR_")),
-            identifier(conf.get("codec", "codec")),
+            identifier(conf.get("prefix", "zcbor_"), fragment=True),
+            identifier(conf.get("guard_prefix", "ZCBOR_"), fragment=True),
+            identifier(conf.get("codec", "codec"), fragment=True),
             conf["public"],
             dict(sorted(tags.items(), key=lambda item: -len(item[0]))),
             conf.get("layout", {}),
@@ -72,13 +73,10 @@ def add_parser(subparsers, zcbor):
     parser.add_argument(
         "--add-entry", action="append", default=[], help="Add another codec or model root"
     )
-    parser.add_argument("--smp", nargs="*", help="Include versioned SMP routes (default: all groups)")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--public-headers", action="store_true")
     mode.add_argument("--list-public-headers", action="store_true")
-    mode.add_argument(
-        "--host-model", action="store_true", help="Print JSON types and SMP routes to stdout"
-    )
+    mode.add_argument("--host-model", action="store_true", help="Print JSON types to stdout")
     mode.add_argument(
         "--client-language",
         choices=("swift", "kotlin", "typescript"),
@@ -102,23 +100,27 @@ def generate(zcbor, args):
     schemas = sorted(args.schema_dir.glob("*.cddl"))
     if not schemas or any(s.stem == "common" for s in schemas):
         raise ValueError("expected CDDL files; common is reserved for shared declarations")
-    owners = {
-        rule: path.stem
-        for path in schemas
-        for rule in zcbor.CddlParser.get_types(path.read_text(encoding="utf-8"))
-    }
+    files = {path.stem: path.read_text(encoding="utf-8") for path in schemas}
+    cddl = "\n".join(files.values())
+    owners = {}
+    for stem, schema in files.items():
+        for name, _, slashes in zcbor.CddlParser.rule_definitions(schema):
+            if slashes:
+                owners.setdefault(name, stem)
+            else:
+                owners[name] = stem
     entries = list(config.public if args.entry_types is None else args.entry_types)
-    if args.host_model or (args.client_language and args.smp is not None):
+    if args.host_model:
         entries = list(args.entry_types or [])
     entries.extend(args.add_entry)
     unknown = (set(config.public) | set(entries) | config.layout.keys()) - owners.keys()
     if unknown:
         raise ValueError(f"unknown configured rules: {sorted(unknown)}")
     if args.public_headers or args.list_public_headers:
-        if args.smp is not None or args.add_entry or args.entry_types or args.compact_maps:
+        if args.add_entry or args.entry_types or args.compact_maps:
             raise ValueError("public header exports take their roots from the project configuration")
-        rules = read_rules(zcbor, schemas)
-        deps = file_dependencies(rules, owners, (s.stem for s in schemas))
+        rules = zcbor.CddlParser.from_cddl(cddl_string=cddl).my_types
+        deps = file_dependencies(rules, owners, files)
         public_files = {"common", *(owners[name] for name in config.public)}
         pending = list(public_files)
         while pending:
@@ -129,18 +131,10 @@ def generate(zcbor, args):
     if args.list_public_headers:
         print(";".join(sorted(public_headers)))
         return
-    version, declarations, routes = None, {}, []
-    macro = config.prefix.upper() + "SMP_"
-    if args.smp is not None or args.host_model or args.client_language:
-        rules = read_rules(zcbor, schemas)
-        if args.smp is not None:
-            version, declarations, operation_entries, routes = compile_routes(
-                rules, args.smp or management_groups(rules), macro
-            )
-            entries.extend(operation_entries)
     entries = list(dict.fromkeys(entries))
     if args.host_model:
-        print(json.dumps({"version": version, "types": host_types(rules, entries), "routes": routes}))
+        rules = zcbor.CddlParser.from_cddl(cddl_string=cddl).my_types
+        print(json.dumps({"types": host_types(rules, entries)}))
         return
     if not args.output_dir:
         raise ValueError("--output-dir is required for generated code")
@@ -150,6 +144,7 @@ def generate(zcbor, args):
             raise ValueError("--compact-maps applies only to C output")
         if not entries:
             raise ValueError("client generation needs at least one entry type")
+        rules = zcbor.CddlParser.from_cddl(cddl_string=cddl).my_types
         language = args.client_language
         filenames = {"swift": "Models.swift", "kotlin": "Models.kt", "typescript": "models.ts"}
         module = import_module(f"{__package__ + '.' if __package__ else ''}host_{language}")
@@ -166,15 +161,7 @@ def generate(zcbor, args):
     out.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=out) as temp:
         stage = Path(temp)
-        if version is not None:
-            write_routes(
-                stage / "smp_routes.h",
-                version,
-                declarations,
-                macro,
-                config.guard_prefix + "SMP_ROUTES_H_",
-            )
-        generate_codecs(zcbor, schemas, entries, stage, config, args.compact_maps)
+        generate_codecs(zcbor, cddl, owners, files, entries, stage, config, args.compact_maps)
         expected = public_headers if args.public_headers else {f.name for f in stage.iterdir()}
         for source in stage.iterdir():
             if source.name not in expected:
@@ -185,7 +172,6 @@ def generate(zcbor, args):
         candidates = set(out.glob("*.cbor.h"))
         for suffix in ("types.h", "decode.h", "encode.h", "decode.c", "encode.c", "tables.c"):
             candidates.add(out / f"{config.codec}_{suffix}")
-        candidates.add(out / "smp_routes.h")
         for path in candidates:
             if path.name not in expected and path.is_file():
                 data = path.read_bytes()

@@ -130,7 +130,7 @@ private class CBORReader(private val bytes: ByteArray) {
             read()
             count++
         }
-        checked(count, min, max)
+        if (count < min) invalid("Value outside $min..$max")
     }
 
     fun map(max: Int, read: (ULong) -> Unit) {

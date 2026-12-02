@@ -20,7 +20,7 @@ _KEYWORDS = set("""
 """.split())
 _RESERVED_TYPES = set("""
     Any Boolean Byte ByteArray ByteArrayOutputStream ByteString CBORReader CBORValue
-    CDDLCodecException CborArray CborEncoder CborMap CharacterCodingException Comparable DataItem
+    CDDLCodecException CborArray CborEncoder CborMap CharacterCodingException Companion Comparable DataItem
     Double DoublePrecisionFloat Float Int List Long NegativeInteger Nothing Short SimpleValue
     SinglePrecisionFloat String UByte UInt ULong UShort UnicodeString Unit UnsignedInteger
 """.split())
@@ -324,7 +324,7 @@ class _Renderer:
             label = _name(option.get("name", option["name"]), upper=True)
             variants.append((label, tags, items[-1]["type"]))
         payload_refs = {self.names[ref] for _, _, kind in variants for ref in rule_references(kind)}
-        reserved = _RESERVED_TYPES | payload_refs | {"Companion", name}
+        reserved = _RESERVED_TYPES | payload_refs | {name}
         require_unique([label for label, _, _ in variants] + list(reserved))
         require_unique([tags for _, tags, _ in variants])
         tag_count = len(variants[0][1])

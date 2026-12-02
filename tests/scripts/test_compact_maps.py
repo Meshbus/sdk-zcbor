@@ -42,11 +42,21 @@ class TestCompactMaps(TestCase):
             {**full, 0: 1}, {**full, 22: 3},
             {**full, 24: b""}, {**full, 33: 0},
         ]
-        duplicate = bytes([0xA6]) + cbor2.dumps(full)[1:] + bytes([0, 0xF5])
+        full_bytes = cbor2.dumps(full)
+        duplicate = bytes([0xA6]) + full_bytes[1:] + bytes([0, 0xF5])
         indefinite = bytes([0xBF]) + cbor2.dumps(reverse)[1:] + bytes([0xFF])
+        # Replace the first key (0) with an eight-byte argument.
+        wide_key = bytes([0x1B]) + (0).to_bytes(8, "big")
+        high_key = cbor2.dumps(1 << 32)
+        wide = full_bytes[:1] + wide_key + full_bytes[2:]
+        unknown = full_bytes[:1] + high_key + full_bytes[2:]
+        mixed_width_duplicate = bytes([0xA6]) + full_bytes[1:] + wide_key + bytes([0xF5])
+        truncated_key = full_bytes[:1] + wide_key[:-1]
         cases = [(cbor2.dumps(case), True) for case in good]
         cases.extend((cbor2.dumps(case), False) for case in bad)
-        cases.extend([(duplicate, False), (cbor2.dumps(full)[:-1], False), (indefinite, False)])
+        cases.extend((case, False) for case in (
+            duplicate, full_bytes[:-1], unknown, mixed_width_duplicate, truncated_key,
+        ))
         with TemporaryDirectory() as temporary:
             work = Path(temporary)
             (work / "test.cddl").write_text(SCHEMA, encoding="utf-8")
@@ -69,8 +79,7 @@ class TestCompactMaps(TestCase):
                     self.assertIn("zcbor_unordered_map_start_decode(state)", generated)
                     for canonical in (False, True):
                         with self.subTest(canonical=canonical):
-                            active = [(data, ok if data != indefinite else not canonical)
-                                      for data, ok in cases]
+                            active = [*cases, (indefinite, not canonical), (wide, not canonical)]
                             self.run_cases(output, active, ordered, reverse, canonical)
 
     def test_link_each_direction_independently(self):

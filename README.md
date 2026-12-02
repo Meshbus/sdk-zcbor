@@ -614,14 +614,9 @@ presence flag. A bounded unsigned field can declare an enum tag and a
 zcbor project --config project.toml --schema-dir schemas --output-dir build/generated
 ```
 
-With `--smp`, each `<service>-mgmt-group-id` literal supplies a versioned
-16-bit address. Its high byte is the common protocol version. The corresponding
-`<service>-mgmt-commands` array contains labelled commands with an 8-bit
-`id` and a `read` or `write` operation (or both). Each operation names the
-`request` and `response` rules. Firmware route constants and the optional
-`--host-model` JSON export use the same validated operation list. The host
-export describes the supported bounded payload types and follows references
-from the selected operations and explicit entries.
+Use `--host-model` with `--entry-types` or `--add-entry` to print a JSON
+description of the selected payload types. The `types` object includes the
+selected rules and the rules they reference.
 
 ### Swift, Kotlin/JVM and TypeScript clients
 
@@ -644,9 +639,9 @@ For a map named `report`, Swift decodes and re-encodes a payload with
 `Report.decodeCBOR(bytes).encodeCBOR()` and TypeScript uses
 `ReportCBOR.encode(ReportCBOR.decode(bytes))`.
 
-Use `--entry-types` to select payloads, or `--smp` to select the payloads of
-management groups. With neither option, generation starts at the project's
-public entries. `--add-entry` appends a root to any selection.
+Use `--entry-types` to select payloads. Without `--entry-types`, generation
+starts at the project's public entries. `--add-entry` appends a root to any
+selection.
 Field names, integer keys, optionality, discriminants and bounds come from the
 CDDL. Project C layout options apply to the firmware generator.
 
@@ -692,9 +687,8 @@ zcbor project --help
 usage: zcbor project [-h] --config CONFIG --schema-dir SCHEMA_DIR
                      [--output-dir OUTPUT_DIR]
                      [--entry-types ENTRY_TYPES [ENTRY_TYPES ...]]
-                     [--add-entry ADD_ENTRY] [--smp [SMP ...]]
-                     [--public-headers | --list-public-headers |
-                     --host-model |
+                     [--add-entry ADD_ENTRY] [--public-headers |
+                     --list-public-headers | --host-model |
                      --client-language {swift,kotlin,typescript}]
                      [--compact-maps]
 
@@ -707,10 +701,9 @@ options:
                         Override default public codec entries
   --add-entry ADD_ENTRY
                         Add another codec or model root
-  --smp [SMP ...]       Include versioned SMP routes (default: all groups)
   --public-headers
   --list-public-headers
-  --host-model          Print JSON types and SMP routes to stdout
+  --host-model          Print JSON types to stdout
   --client-language {swift,kotlin,typescript}
                         Generate host types and CBOR codecs for the selected
                         entry types

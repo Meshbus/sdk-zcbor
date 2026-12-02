@@ -139,7 +139,7 @@ private struct CBORReader {
             try read(&self)
             count += 1
         }
-        _ = try checked(count, in: range)
+        guard count >= range.lowerBound else { throw CDDLCodecError.outOfRange }
     }
 
     mutating func map(

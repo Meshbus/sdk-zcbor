@@ -697,28 +697,27 @@ class CddlParser:
         return getrp(r"\\\n").sub(" ", instr)
 
     @classmethod
-    def get_types(cls, cddl_string, prelude_names=()):
-        """Returns a dict containing multiple typename=>string
-
-        prelude_names are the types defined in the prelude, if it was appended to cddl_string.
-        They are used for giving a hint in the error message for duplicate types."""
+    def rule_definitions(cls, cddl_string):
+        """Yield each rule name, body and operator prefix in source order."""
         instr = cls.strip_comments(cddl_string)
         instr = cls.resolve_backslashes(instr)
         type_regex = (
             r"(\s*?\$?\$?([\w-]+)\s*(\/{0,2})=\s*(.*?)(?=(\Z|\s*\$?\$?[\w-]+\s*\/{0,2}=(?!\>))))"
         )
-        result = defaultdict(lambda: "")
-        types = [
-            (key, value, slashes)
-            for (_1, key, slashes, value, _2) in getrp(type_regex, S | M).findall(instr)
-        ]
-        for key, value, slashes in types:
+        for _, key, slashes, value, _ in getrp(type_regex, S | M).findall(instr):
+            yield key, value, slashes
+
+    @classmethod
+    def get_types(cls, cddl_string, prelude_names=()):
+        """Return complete rule bodies after collecting bases and extensions."""
+        result = {}
+        extensions = defaultdict(list)
+        for key, value, slashes in cls.rule_definitions(cddl_string):
             if slashes:
-                result[key] += slashes
-                result[key] += value
-                result[key] = result[key].lstrip(slashes)  # strip from front
+                result.setdefault(key, None)
+                extensions[key].append((slashes, value))
             else:
-                if key in result:
+                if result.get(key) is not None:
                     hint = (
                         f" ({key} is also defined in the CDDL prelude, which is included by "
                         "default. Pass prelude=False (CLI: --no-prelude) if your CDDL already "
@@ -728,7 +727,12 @@ class CddlParser:
                     )
                     raise CddlParsingError(f"Duplicate CDDL type found: {key}{hint}")
                 result[key] = value
-        return dict(result)
+        for key, additions in extensions.items():
+            base = result[key]
+            if base is None:
+                _, base = additions.pop(0)
+            result[key] = base + "".join(slashes + value for slashes, value in additions)
+        return result
 
     backslash_quotation_mark = r"\""
 
@@ -1921,14 +1925,11 @@ class CddlParser:
 c_keywords = [
     "alignas",
     "alignof",
-    "atomic_bool",
-    "atomic_int",
     "auto",
     "bool",
     "break",
     "case",
     "char",
-    "complex",
     "const",
     "constexpr",
     "continue",
@@ -1943,11 +1944,9 @@ c_keywords = [
     "for",
     "goto",
     "if",
-    "imaginary",
     "inline",
     "int",
     "long",
-    "noreturn",
     "nullptr",
     "register",
     "restrict",
@@ -1971,6 +1970,9 @@ c_keywords = [
     "while",
 ]
 
+
+# Also avoid common library names when deriving identifiers from CDDL labels.
+c_library_names = {"atomic_bool", "atomic_int", "complex", "imaginary", "noreturn"}
 
 c_keywords_underscore = [
     "_Alignas",
@@ -2802,7 +2804,7 @@ class CodeGenerator(CddlXcoder):
 
     def var_func_name(self, with_prefix=False):
         name = self.id(with_prefix=with_prefix)
-        if name in c_keywords:
+        if name in c_keywords or name in c_library_names:
             name = name.capitalize()
         elif name in c_keywords_underscore:
             name = "_" + name
@@ -4722,6 +4724,7 @@ class CodeRenderer:
 
         self.sorted_types = dict()
         self.functions = dict()
+        self.used_storage_codecs = {}
         self.type_defs = dict()
         self.named_enums = dict()
         self.defines = dict()
@@ -4905,9 +4908,7 @@ and
         return xcoder._replace(type_name=arg_type, body=f"{runtime}({args})")
 
     def used_funcs(self, mode):
-        """Return a list of encoder/decoder functions for all defined types, with unused
-        functions removed.
-        """
+        """Find the state adapters, tables and storage callbacks used by the entries."""
         mod_entry_types = [
             XcoderTuple(
                 func_type.xcode(res_var=func_type.full_result_var()),
@@ -4933,7 +4934,9 @@ and
         available.update(entries)
         pending = [xcoder for xcoder in mod_entry_types if not record_table(xcoder)]
         used = set()
-        names = getrp(rf"\b{mode}_\w+")
+        called = set()
+        literals = getrp(r'"(?:[^"\\]|\\.)*"')
+        calls = getrp(r"\bZCBOR_CUSTOM_CAST_FP\((\w+)\)|\b(\w+)\(")
         while pending:
             xcoder = pending.pop()
             if xcoder.func_name in used:
@@ -4943,8 +4946,14 @@ and
             bodies = [xcoder.body]
             if xcoder.body.startswith(f"zcbor_compact_map_{mode}"):
                 bodies.extend(body for _, body in self.compact_callbacks[mode].get(xcoder.func_name, {}).values())
-            pending.extend(available[name] for name in names.findall(linesep.join(bodies)) if name in available)
+            source = literals.sub('""', linesep.join(bodies))
+            names = [callback or direct for callback, direct in calls.findall(source)]
+            called.update(names)
+            pending.extend(available[name] for name in names if name in available)
 
+        self.used_storage_codecs[mode] = tuple(
+            codec for codec in self.storage_codecs if f"{codec.codec}_{mode}" in called
+        )
         helpers = [xcoder for xcoder in self.functions[mode]
                    if xcoder.func_name in used and xcoder.func_name not in entries]
         return helpers + [xcoder for xcoder in reversed(mod_entry_types) if xcoder.func_name in used]
@@ -5126,15 +5135,14 @@ static bool {xcoder.func_name}(
             functions.append(linesep.join(lines))
         return (linesep * 2).join(functions)
 
-    def render_storage_codecs(self, mode):
-        return linesep.join(codec.helper(mode) for codec in self.storage_codecs)
-
     def render_c_file(self, header_file_name, mode, shared_tables=False):
         """Render the entire generated C file contents."""
         compact = self.compact_tables[mode]
+        storage = self.used_storage_codecs[mode]
+        storage_helpers = linesep.join(codec.helper(mode) for codec in storage)
         compact_data = ""
         compact_header = ""
-        if compact or any(isinstance(codec, InlineString) for codec in self.storage_codecs):
+        if compact or any(isinstance(codec, InlineString) for codec in storage):
             compact_header = '#include "zcbor_compact.h"\n'
         if compact:
             if shared_tables:
@@ -5163,7 +5171,7 @@ do { \\
 #include "zcbor_{mode}.h"
 #include "{header_file_name}"
 #include "zcbor_print.h"
-{compact_header}{self.render_storage_codecs(mode)}
+{compact_header}{storage_helpers}
 {self.render_cast_macro(mode)}
 
 {self.render_smart_search_check() if self.needs_map_smart_search[mode] else ''}
