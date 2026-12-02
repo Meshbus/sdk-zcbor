@@ -350,7 +350,10 @@ member in both encoder and decoder trees. The options select the C member
 name, presence flag, metadata order and repetition count type. For example,
 `member.set_member_layout(name="items", count_type="uint16_t", metadata_first=True)`
 declares a 16-bit count before the inline array and checks that the schema's
-maximum count fits. A presence flag on a required map member is set on
+maximum count fits. For an unkeyed `0*1` item this explicit count keeps
+`items_count` and `items[1]`. Use `count_type="size_t"` for a native-width
+count. Without a count layout the same item uses its usual presence flag.
+A presence flag on a required map member is set on
 decode and checked on encode. Its key remains mandatory on the wire.
 
 A generator that supplies an inline string representation can override

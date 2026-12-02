@@ -91,18 +91,27 @@ class TestCompactValues(TestCase):
         modes = ["encode", "decode"]
         schema = """entry = { &(number: 1) => 0..255 }
                     batch = [0*2 item: entry]
+                    single = [0*1 item: entry]
+                    native = [0*1 word: uint]
+                    optional = [? word: uint]
                     large = [0*65536 item: uint]"""
+        roots = ["batch", "single", "native", "optional"]
         entries = {}
         for mode in modes:
             rules = api["CodeGenerator"].from_cddl(
-                mode=mode, cddl_string=schema, entry_type_names=["batch"],
+                mode=mode, cddl_string=schema, entry_type_names=roots,
                 short_names=True, unordered_maps=True,
             ).my_types
             rules["entry"].value[0].set_member_layout(presence="has_number", metadata_first=True)
             rules["batch"].value[0].set_member_layout(name="values", count_type="uint16_t", metadata_first=True)
+            item = rules["single"].value[0]
+            with self.assertRaisesRegex(ValueError, "presence"):
+                item.set_member_layout(count_type="uint16_t", presence="has_value")
+            item.set_member_layout(name="values", count_type="uint16_t", metadata_first=True)
+            rules["native"].value[0].set_member_layout(name="words", count_type="size_t")
             with self.assertRaisesRegex(ValueError, "uint16_t"):
                 rules["large"].value[0].set_member_layout(count_type="uint16_t")
-            entries[mode] = [rules["batch"]]
+            entries[mode] = [rules[name] for name in roots]
 
         for compact in (False, True):
             with self.subTest(compact=compact), TemporaryDirectory() as tmp:

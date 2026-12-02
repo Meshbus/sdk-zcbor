@@ -2688,23 +2688,40 @@ class CodeGenerator(CddlXcoder):
     presence_name = None
     metadata_first = False
     count_type = "size_t"
+    counted_singleton = False
 
-    def set_member_layout(self, *, name=None, presence=None, metadata_first=False, count_type="size_t"):
+    def present_var_condition(self):
+        return not self.counted_singleton and super().present_var_condition()
+
+    def count_var_condition(self):
+        return self.counted_singleton or super().count_var_condition()
+
+    def set_member_layout(self, *, name=None, presence=None, metadata_first=False, count_type=None):
         """Bind a C member without changing the wire name, ordering or cardinality.
 
         A presence flag on a required map key is a C-side invariant. The
         decoder sets the flag after reading the key, and the encoder checks it.
         """
-        if presence and not (self.present_var_condition()
+        # CDDL gives ? and 0*1 the same wire cardinality. Only an explicit
+        # count on an unkeyed item selects an array for the zero-or-one case.
+        counted_singleton = (
+            count_type is not None and self.key is None and (self.min_qty, self.max_qty) == (0, 1)
+        )
+        if counted_singleton and presence:
+            raise ValueError("a counted member cannot also have a presence flag")
+        if presence and not (super().present_var_condition()
                              or self.key and self.min_qty == self.max_qty == 1 and not self.is_unambiguous()):
             raise ValueError("presence requires an optional member or a stored value at a required map key")
-        if count_type != "size_t" and not (count_type == "uint16_t" and self.count_var_condition()
-                                           and isinstance(self.max_qty, int) and self.max_qty <= UINT16_MAX):
+        if count_type not in (None, "size_t") and not (
+            count_type == "uint16_t" and isinstance(self.max_qty, int) and self.max_qty <= UINT16_MAX
+            and (counted_singleton or super().count_var_condition())
+        ):
             raise ValueError("uint16_t count requires a bounded repetition of at most 65535")
+        self.counted_singleton = counted_singleton
         self.member_name = name
         self.presence_name = presence
         self.metadata_first = metadata_first
-        self.count_type = count_type
+        self.count_type = count_type or "size_t"
 
     def __init__(
         self,
@@ -3282,7 +3299,8 @@ class CodeGenerator(CddlXcoder):
                 var_name = self.var_name()
                 equal = self.min_qty == self.max_qty and self.min_qty is not None
                 max_qty = self.val_define_name_or_lit("MAX_QTY" if not equal else "QTY")
-                var_type[-1] += f' {var_name}{f"[{max_qty}]" if full and self.max_qty != 1 else ""}'
+                extent = f"[{max_qty}]" if full and (self.max_qty != 1 or self.counted_singleton) else ""
+                var_type[-1] += f" {var_name}{extent}"
             var_type = add_semicolon(var_type)
         return var_type
 
