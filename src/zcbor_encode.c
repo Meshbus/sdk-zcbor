@@ -10,6 +10,7 @@
 #include <string.h>
 #include "zcbor_encode.h"
 #include "zcbor_common.h"
+#include "zcbor_compact.h"
 #include "zcbor_print.h"
 
 _Static_assert((sizeof(size_t) == sizeof(void *)),
@@ -849,4 +850,130 @@ void zcbor_new_encode_state(zcbor_state_t *state_array, size_t n_states,
 		uint8_t *payload, size_t payload_len, size_t elem_count)
 {
 	zcbor_new_state(state_array, n_states, payload, payload_len, elem_count, NULL, 0);
+}
+
+
+bool zcbor_inline_string_encode(zcbor_state_t *state, const uint8_t *bytes, size_t length,
+		bool text, const struct zcbor_compact_range *ranges, size_t count)
+{
+	struct zcbor_string str = {.value = bytes, .len = length};
+
+	if (text) {
+		size_t capacity = (size_t)ranges[count - 1].max + 1;
+		const uint8_t *end = memchr(bytes, 0, capacity);
+
+		if (end == NULL) {
+			ZCBOR_ERR(ZCBOR_ERR_WRONG_RANGE);
+		}
+		str.len = (size_t)(end - bytes);
+		if (!zcbor_compact_text_valid(str.value, str.len)) {
+			ZCBOR_ERR(ZCBOR_ERR_WRONG_VALUE);
+		}
+	}
+	if (!zcbor_inline_length_valid(str.len, ranges, count)) {
+		ZCBOR_ERR(ZCBOR_ERR_WRONG_RANGE);
+	}
+	return text ? zcbor_tstr_encode(state, &str) : zcbor_bstr_encode(state, &str);
+}
+
+
+bool zcbor_compact_map_encode_with_values(zcbor_state_t *state, const void *input,
+		const struct zcbor_compact_map *map, zcbor_compact_encode_value_t *value_cb)
+{
+	const struct zcbor_compact_field *fields = map->fields;
+	const size_t count = map->count;
+	const uint8_t *data = input;
+
+	if (!zcbor_map_start_encode(state, count)) {
+		return false;
+	}
+	for (size_t i = 0; i < count; ++i) {
+		const struct zcbor_compact_field *field = &fields[i];
+		const void *value = field->offset ? data + field->offset : data;
+		uint8_t width = field->kind_size & 0x0f;
+		uint8_t kind = field->kind_size >> 4;
+		bool ok;
+
+		if (field->present != UINT16_MAX && !*(const bool *)(data + field->present)) {
+			continue;
+		}
+		if (!zcbor_uint32_put(state, field->key)) {
+			goto fail;
+		}
+		if (kind < ZCBOR_COMPACT_INLINE_BSTR && map->ranges &&
+		    !zcbor_compact_in_range(value, field->kind_size, &map->ranges[field->range])) {
+			zcbor_error(state, ZCBOR_ERR_WRONG_RANGE);
+			goto fail;
+		}
+		switch (kind) {
+		case ZCBOR_COMPACT_UINT64:
+		case ZCBOR_COMPACT_UINT:
+			ok = zcbor_uint_encode(state, value, width);
+			break;
+		case ZCBOR_COMPACT_INT64:
+		case ZCBOR_COMPACT_INT:
+			ok = zcbor_int_encode(state, value, width);
+			break;
+		case ZCBOR_COMPACT_BOOL:
+			ok = zcbor_bool_encode(state, value);
+			break;
+		case ZCBOR_COMPACT_BSTR:
+			ok = zcbor_bstr_encode(state, value);
+			break;
+		case ZCBOR_COMPACT_TSTR:
+			ok = zcbor_tstr_encode(state, value);
+			break;
+		case ZCBOR_COMPACT_INLINE_BSTR: {
+			size_t len;
+
+			memcpy(&len, value, sizeof(len));
+			ok = zcbor_inline_string_encode(state, (const uint8_t *)value + sizeof(len),
+					len, false, map->ranges + field->range, width);
+			break;
+		}
+		case ZCBOR_COMPACT_INLINE_TSTR:
+			ok = zcbor_inline_string_encode(state, value, 0, true,
+					&map->ranges[field->range], width);
+			break;
+		case ZCBOR_COMPACT_VALUE:
+			if (value_cb == NULL) {
+				zcbor_error(state, ZCBOR_ERR_BAD_ARG);
+				goto fail;
+			}
+			ok = value_cb(state, value, field->key);
+			break;
+		default:
+			ok = zcbor_float32_encode(state, value);
+			break;
+		}
+		if (!ok) {
+			goto fail;
+		}
+	}
+	if (zcbor_map_end_encode(state, count)) {
+		return true;
+	}
+
+fail:
+	(void)zcbor_list_map_end_force_encode(state);
+	return false;
+}
+
+
+bool zcbor_compact_map_encode(zcbor_state_t *state, const void *input,
+		const struct zcbor_compact_map *map)
+{
+	return zcbor_compact_map_encode_with_values(state, input, map, NULL);
+}
+
+
+int zcbor_compact_encode(uint8_t *payload, size_t payload_len, const void *input,
+		size_t *payload_len_out, const struct zcbor_compact_map *map)
+{
+	zcbor_state_t states[ZCBOR_COMPACT_STATES];
+
+	zcbor_compact_entry_start(states, payload, payload_len, 0);
+	bool ok = zcbor_compact_map_encode(states, input, map);
+
+	return zcbor_entry_function_result(states, ok, payload, payload_len, payload_len_out);
 }

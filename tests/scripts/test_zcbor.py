@@ -2792,6 +2792,45 @@ class TestGroupChoices(PopenTest, TempdTest):
             with self.subTest(name=name, value=value), self.assertRaises(zcbor.CddlValidationError):
                 types[name].validate_obj(value)
 
+    def test_public_integer_enum_types(self):
+        schema = self.tempd / "enums.cddl"
+        schema.write_text("""
+            state = &(off: -2, idle: 0, busy: 9)
+            version = &(current: 7)
+            features = uint .bits flags
+            flags = &(first: 1, third: 3)
+            state-value = {1 => uint, 2 => uint}
+            message = {1 => state, 2 => version, 3 => flags, 4 => features, 5 => state-value}
+        """, encoding="utf-8")
+        for flags in ([], ["--compact-maps"], ["--defines"]):
+            with self.subTest(flags=flags):
+                self.popen_test(["zcbor", "code", "-c", schema, "-t", "message", "version",
+                                 "-e", "-d", "--unordered-maps", "--short-names", *flags,
+                                 "--output-c", self.tempd / "enums.c", "--output-h", self.tempd / "enums.h"])
+                common = ["-I", p_root / "include", "-I", self.tempd, "-fsyntax-only"]
+                if cc := which("cc"):
+                    self.popen_test([cc, "-std=c11", *common, "-x", "c", "-"], input=b"""
+                        #include "enums_types.h"
+                        _Static_assert(state_off_c == -2 && state_busy_c == 9, "wire values");
+                        _Static_assert(version_current_c == 7, "singleton");
+                        _Static_assert(_Generic(((struct state *)0)->state_choice,
+                                                state_value_2: 1, default: 0), "member type");
+                        enum state_value_2 select_state(state_value_2 mode) { return mode; }
+                        version_value version(void) { return version_current_c; }
+                        flags_value flag(void) { return flags_choice_third_c; }
+                    """)
+                if cxx := which("c++"):
+                    self.popen_test([cxx, "-std=c++11", *common, "-x", "c++", "-"], input=b"""
+                        #include <type_traits>
+                        #include "enums_types.h"
+                        static_assert(std::is_enum<state_value_2>::value, "named enum");
+                        static_assert(std::is_same<decltype(state::state_choice), state_value_2>::value,
+                                      "member type");
+                        static_assert(state::state_busy_c == 9, "existing scoped enumerator");
+                        state_value_2 select_state() { return state_value_2::state_off_c; }
+                        version_value version() { return version_current_c; }
+                    """)
+
     def test_generated_names(self):
         p_cddl = self.tempd / "choices.cddl"
         p_cddl.write_text(self.cddl, encoding="utf-8")

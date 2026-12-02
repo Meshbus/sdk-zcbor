@@ -23,6 +23,7 @@ Added via `add_helptext.py`
 if __name__ == "__main__":
     commands = [
         ["zcbor", "--help"],
+        ["zcbor", "project", "--help"],
         ["zcbor", "code", "--help"],
         ["zcbor", "validate", "--help"],
         ["zcbor", "convert", "--help"],

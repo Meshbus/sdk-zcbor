@@ -379,6 +379,13 @@ bool zcbor_multi_decode_w_backup(size_t min_decode, size_t max_decode, size_t *n
 		zcbor_decoder_t decoder, zcbor_state_t *state, void *result,
 		size_t result_len);
 
+/** Decode a bounded repetition into an owning C value with a 16-bit count.
+ * The bounds must fit uint16_t. Commit the count only on success.
+ */
+bool zcbor_multi_decode_uint16(size_t min_decode, size_t max_decode, uint16_t *num_decode,
+		zcbor_decoder_t decoder, zcbor_state_t *state, void *result,
+		size_t result_len, bool backup);
+
 /** Attempt to decode a value that might not be present in the data.
  *
  * Works like @ref zcbor_multi_decode, with @p present as num_decode.

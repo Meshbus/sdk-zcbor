@@ -7,7 +7,7 @@
 
 from regex import compile, S, M, DOTALL
 from pprint import pformat, pprint
-from os import path, linesep, makedirs
+from os import path, linesep
 from collections import defaultdict, namedtuple
 from collections.abc import Hashable, Mapping
 from copy import deepcopy
@@ -541,6 +541,7 @@ class CddlParser:
         self.bareword_key = False
         self.is_group_union = False  # Distinguish group choices (//) from type choices (/).
         self.is_group_enumeration = False  # A type choice made by projecting a group's values.
+        self.group_choice_rule = None  # Named projection, including a flattened singleton.
         # The element specified via.cbor or.cborseq(only for byte
         # strings).self.cbor is of the same class as self.
         self.cbor = None
@@ -646,6 +647,9 @@ class CddlParser:
             my_control_groups[name] = group
         for name, parsed in my_types.items():
             my_types[name] = parsed.flatten()[0]
+            # Preserve the rule name even when a one-value choice folds to a literal.
+            if parsed.is_group_enumeration:
+                my_types[name].group_choice_rule = name
 
         counter(True)
 
@@ -786,6 +790,10 @@ class CddlParser:
             or ("".join(f"t{t}" for t in self.tags) + self.type.lower())
         ).replace("-", "_")
 
+        return self.c_identifier(raw_name)
+
+    @staticmethod
+    def c_identifier(raw_name):
         # Make the name compatible with C variable names
         # (don't start with a digit, don't use accented letters or symbols other than '_')
         name_regex = getrp(r"[a-zA-Z_][a-zA-Z\d_]*")
@@ -1272,8 +1280,10 @@ class CddlParser:
         self.type = new_type
         self.set_min_value(min_val, True)
         self.set_max_value(max_val, inc_end)
-        if new_type in "UINT":
-            self.set_size_range(sizeof(min_val), sizeof(max_val))
+        if new_type == "UINT":
+            # The next CBOR argument width can exceed the value's byte length
+            # (e.g. 2**32 uses eight wire bytes). Keep the explicit lower bound.
+            self.set_max_size(sizeof(max_val))
         if new_type == "NINT":
             self.set_size_range(sizeof(abs(max_val)), sizeof(abs(min_val)))
         if new_type == "INT":
@@ -2674,6 +2684,28 @@ class CddlTypes(NamedTuple):
 class CodeGenerator(CddlXcoder):
     """Class for generating C code that encode/decodes CBOR and validates it according to the CDDL."""
 
+    member_name = None
+    presence_name = None
+    metadata_first = False
+    count_type = "size_t"
+
+    def set_member_layout(self, *, name=None, presence=None, metadata_first=False, count_type="size_t"):
+        """Bind a C member without changing the wire name, ordering or cardinality.
+
+        A presence flag on a required map key is a C-side invariant. The
+        decoder sets the flag after reading the key, and the encoder checks it.
+        """
+        if presence and not (self.present_var_condition()
+                             or self.key and self.min_qty == self.max_qty == 1 and not self.is_unambiguous()):
+            raise ValueError("presence requires an optional member or a stored value at a required map key")
+        if count_type != "size_t" and not (count_type == "uint16_t" and self.count_var_condition()
+                                           and isinstance(self.max_qty, int) and self.max_qty <= UINT16_MAX):
+            raise ValueError("uint16_t count requires a bounded repetition of at most 65535")
+        self.member_name = name
+        self.presence_name = presence
+        self.metadata_first = metadata_first
+        self.count_type = count_type
+
     def __init__(
         self,
         *,
@@ -2762,6 +2794,8 @@ class CodeGenerator(CddlXcoder):
 
     def var_name(self, with_prefix=False):
         """Name of variables and enum members for this element."""
+        if self.member_name and not with_prefix:
+            return self.member_name
         if (
             self.type in ["LIST", "MAP", "GROUP"]
             and not self.repeated_multi_var_condition()
@@ -2792,7 +2826,7 @@ class CodeGenerator(CddlXcoder):
 
     def present_var_name(self):
         """Name of the "present" variable for this element."""
-        return "%s_present" % (self.var_name())
+        return self.presence_name or "%s_present" % (self.var_name())
 
     def present_var_access(self):
         """Full "path" of the "present" variable for this element."""
@@ -2848,7 +2882,9 @@ class CodeGenerator(CddlXcoder):
     def multi_val_condition(self):
         """Whether this element's actual value has multiple members."""
         return self.type in ["LIST", "MAP", "GROUP", "UNION"] and (
-            len(self.value) > 1 or (len(self.value) == 1 and self.value[0].multi_member_decl())
+            len(self.value) > 1 or (len(self.value) == 1 and (
+                self.value[0].multi_member_decl() or bool(self.value[0].presence_name)
+            ))
         )
 
     def repeated_multi_var_condition(self):
@@ -3084,7 +3120,7 @@ class CodeGenerator(CddlXcoder):
 
     def count_var(self):
         """Declaration of the "count" variable for this element."""
-        return ["size_t %s;" % self.count_var_name()]
+        return [f"{self.count_type} {self.count_var_name()};"]
 
     def anonymous_choice_var(self, use_val_defines=False):
         """Declaration of the "choice" variable for this element."""
@@ -3175,6 +3211,19 @@ class CodeGenerator(CddlXcoder):
             return "double"
         else:
             raise ValueError("Floats must have 2, 4 or 8 bytes of precision.")
+
+    def uses_custom_storage(self):
+        """Return True when a compact scalar cannot use the standard C representation."""
+        return False
+
+    def compact_inline_string_ranges(self):
+        """Return inclusive byte-length ranges for an inline C string, or None.
+
+        A TSTR uses a NUL-terminated char array and excludes embedded NUL.
+        A BSTR uses a size_t size immediately followed by a uint8_t bytes
+        array. The largest permitted length is the payload capacity.
+        """
+        return None
 
     def val_type_name(self):
         """Name of the type of this element's actual value variable."""
@@ -3302,15 +3351,10 @@ class CodeGenerator(CddlXcoder):
         else:
             decl = self.repeated_declaration()
 
-        if self.count_var_condition():
-            count_var = self.count_var()
-            decl += count_var
-
-        if self.present_var_condition():
-            present_var = self.present_var()
-            decl += present_var
-
-        return decl
+        metadata = self.count_var() if self.count_var_condition() else []
+        if self.present_var_condition() or self.presence_name:
+            metadata += self.present_var()
+        return metadata + decl if self.metadata_first else decl + metadata
 
     def single_var_type(self, full=True):
         """Return the type definition of this element.
@@ -3338,21 +3382,23 @@ class CodeGenerator(CddlXcoder):
             )
         return self.enclose("struct", declaration)
 
-    def type_def(self):
+    def type_def(self, named_enums=None):
         """Return the type definition of this element, and all its children + key + cbor."""
         ret_val = []
+        if named_enums is not None and self.group_choice_rule is not None:
+            named_enums[self.group_choice_rule] = self
         if self.type in ["LIST", "MAP", "GROUP", "UNION"]:
             ret_val.extend(
-                [elem for typedef in [child.type_def() for child in self.value] for elem in typedef]
+                elem for child in self.value for elem in child.type_def(named_enums)
             )
         if self.bits:
             ret_val.extend(self.my_control_groups[self.bits.value].type_def_bits())
         if self.cbor_var_condition():
-            ret_val.extend(self.cbor.type_def())
+            ret_val.extend(self.cbor.type_def(named_enums))
         if self.reduced_key_var_condition():
-            ret_val.extend(self.key.type_def())
+            ret_val.extend(self.key.type_def(named_enums))
         if self.type == "OTHER":
-            ret_val.extend(self.my_types[self.value].type_def())
+            ret_val.extend(self.my_types[self.value].type_def(named_enums))
         if self.repeated_type_def_condition():
             type_def_list = self.single_var_type(full=False)
             if type_def_list:
@@ -4126,7 +4172,7 @@ class CodeGenerator(CddlXcoder):
         else:
             return [self.key.full_xcode(res_var=res_var, union_int=union_int)]
 
-    def repeated_xcode(self, *, res_var, union_int=None):
+    def repeated_xcode(self, *, res_var, union_int=None, with_key=True):
         """Return the full code needed to encode/decode this element.
 
         Including children, key and cbor, excluding repetitions.
@@ -4155,15 +4201,20 @@ class CodeGenerator(CddlXcoder):
             "OTHER": lambda: do_xcode_single_func_prim(val_union_int),
         }[self.type]
         xcoders = []
-        if self.key:
+        required_flag = self.presence_name and not self.present_var_condition()
+        if required_flag and self.mode == "encode":
+            xcoders.append(f"({self.present_var_access()} || (zcbor_error(state, ZCBOR_ERR_WRONG_VALUE), false))")
+        if with_key and self.key:
             xcoders.extend(self.xcode_key(res_var=res_var, union_int=union_int))
         if self.tags:
             xcoders.extend(self.xcode_tags(res_var=res_var))
         if self.mode == "decode":
             xcoders.append(xcoder())
             xcoders.extend(range_checks)
-            if self.key and self.unordered_maps:
+            if with_key and self.key and self.unordered_maps:
                 xcoders.append("zcbor_elem_processed(state)")
+            if required_flag:
+                xcoders.append(f"({self.present_var_access()} = true)")
         elif self.type == "BSTR" and self.cbor:
             xcoders.append(xcoder())
             xcoders.extend(self.range_checks("tmp_str"))
@@ -4297,14 +4348,23 @@ class CodeGenerator(CddlXcoder):
         elif self.count_var_condition():
             func, arg = self.repeated_single_func(res_var=res_var, ptr_result=True)
 
-            multi_func = "zcbor_multi_decode" if self.mode == "decode" else "zcbor_multi_encode_minmax"
-            if self.mode == "decode" and self.multi_decode_w_backup_condition():
-                multi_func = "zcbor_multi_decode_w_backup"
             equal = self.min_qty == self.max_qty and self.min_qty is not None
-            return f"{multi_func}(%s, %s, &%s, ZCBOR_CUSTOM_CAST_FP(%s), %s, %s)" % (
+            count = self.count_var_access()
+            extra = ""
+            if self.mode == "encode":
+                multi_func = "zcbor_multi_encode_minmax"
+                if self.count_type == "uint16_t":
+                    count = f"(size_t){{{count}}}"
+            else:
+                backup = self.multi_decode_w_backup_condition()
+                multi_func = "zcbor_multi_decode_w_backup" if backup else "zcbor_multi_decode"
+                if self.count_type == "uint16_t":
+                    multi_func = "zcbor_multi_decode_uint16"
+                    extra = ", true" if backup else ", false"
+            return f"{multi_func}(%s, %s, &%s, ZCBOR_CUSTOM_CAST_FP(%s), %s, %s{extra})" % (
                 self.val_define_name_or_lit("MIN_QTY" if not equal else "QTY"),
                 self.val_define_name_or_lit("MAX_QTY" if not equal else "QTY"),
-                self.count_var_access(),
+                count,
                 func,
                 xcode_args("*" + arg if arg != "NULL" and self.result_len() != "0" else arg),
                 self.result_len(),
@@ -4355,7 +4415,275 @@ int cbor_{self.xcode_func_name()}(
 		{"size_t *payload_len_out"})"""
 
 
+class InlineString(NamedTuple):
+    """C storage chosen by a generator client for a bounded CBOR string."""
+    kind: str
+    ranges: tuple[tuple[int, int], ...]
+    ctype: str
+    codec: str
+    size_type: str = "size_t"
+
+    @property
+    def capacity(self):
+        return max(high for _, high in self.ranges)
+
+    def declaration(self):
+        if self.kind == "TSTR":
+            return f"typedef char {self.ctype}[{self.capacity + 1}];"
+        return (f"typedef struct {{\n\t{self.size_type} size;\n"
+                f"\tuint8_t bytes[{max(1, self.capacity)}];\n}} {self.ctype};")
+
+    def helper(self, mode):
+        """Make a typed callback for regular codecs and compact VALUE fields."""
+        text = self.kind == "TSTR"
+        const = "const " if mode == "encode" else ""
+        # Place the greatest upper bound last: the runtime uses it as the text capacity.
+        bounds = sorted(self.ranges, key=lambda bound: bound[1])
+        if not bounds or any(not 0 <= low <= high < UINT32_MAX for low, high in bounds):
+            raise ValueError(f"Invalid inline string bounds for {self.ctype}: {bounds}")
+        limits = ", ".join(f"{{{low}U, {high}U}}" for low, high in bounds)
+        bytes_arg = f"({const}uint8_t *)*value" if text else "value->bytes"
+        args = f"{'true' if text else 'false'}, limits, {len(bounds)}U"
+        if mode == "encode":
+            length = "0" if text else "value->size"
+            call = f"return zcbor_inline_string_encode(state, {bytes_arg}, {length}, {args});"
+        elif text:
+            call = f"return zcbor_inline_string_decode(state, {bytes_arg}, NULL, {args});"
+        elif self.size_type == "size_t":
+            call = f"return zcbor_inline_string_decode(state, {bytes_arg}, &value->size, {args});"
+        else:
+            call = (f'size_t length;\n'
+                    f'    if (!zcbor_inline_string_decode(state, {bytes_arg}, &length, {args})) '
+                    '{ return false; }\n    value->size = length;\n    return true;')
+        length_check = ""
+        if not text and self.size_type != "size_t":
+            length_check = (f'    _Static_assert(({self.size_type}){self.capacity}U == {self.capacity}U, '
+                            '"inline byte string length too narrow");\n')
+        return (f"static inline bool {self.codec}_{mode}(zcbor_state_t *state, "
+                f"{const}{self.ctype} *value)\n{{\n{length_check}"
+                f"    static const struct zcbor_compact_range limits[] = {{{limits}}};\n"
+                f"    {call}\n}}\n")
+
+
+class CompactField(NamedTuple):
+    key: int
+    member: str  # Empty for the public value itself or a whole-object callback.
+    present: str | None
+    kind: str
+    ranges: tuple[tuple[int, int], ...]  # Consecutive min/max words in the shared range pool.
+
+
+def compact_string_ranges(ranges):
+    """Coalesce allowed lengths so the last bound is the inline buffer capacity."""
+    merged = []
+    for low, high in sorted(ranges):
+        if not 0 <= low <= high < UINT32_MAX:
+            return ()
+        if merged and low <= merged[-1][1] + 1:
+            merged[-1] = (merged[-1][0], max(high, merged[-1][1]))
+        else:
+            merged.append((low, high))
+    # The low nibble of kind_size holds the number of consecutive ranges.
+    return tuple(merged) if len(merged) <= 15 else ()
+
+
+def compact_scalar(child, member):
+    """Describe scalars that the shared runtime can process without a callback."""
+    named = child.type == "OTHER"
+    while child.type == "OTHER":
+        if child.tags or child.cbor or child.bits or any(bound is not None for bound in (
+            child.min_value, child.max_value, child.min_size, child.max_size
+        )):
+            return None
+        child = child.my_types[child.value]
+        if (child.min_qty, child.max_qty) != (1, 1) or child.key:
+            return None
+
+    if child.tags or child.cbor or child.bits:
+        return None
+    if child.type in ("BSTR", "TSTR") and child.value is None:
+        intervals = child.compact_inline_string_ranges()
+        if intervals is not None:
+            ranges = compact_string_ranges(intervals)
+            return (member, "INLINE_" + child.type, ranges) if ranges else None
+    if child.uses_custom_storage():
+        return None
+    if named and child.type == "UNION" and child.is_group_enumeration and all(
+        choice.type == "UINT" and choice.value is not None and not choice.tags for choice in child.value
+    ):
+        values = {choice.value for choice in child.value}
+        low, high = min(values), max(values)
+        if high <= INT32_MAX and high - low + 1 == len(values):
+            path = ".".join(filter(None, (member, child.choice_var_name())))
+            return path, "UINT", ((low, high),)
+    if child.value is not None:
+        return None
+    if child.type in ("UINT", "INT", "NINT") and child.min_value_inclusive and child.max_value_inclusive:
+        bits = child.bit_size()
+        low, high = (0, (1 << bits) - 1) if child.type == "UINT" else (
+            -(1 << (bits - 1)), (1 << (bits - 1)) - 1
+        )
+        kind = "UINT" if child.type == "UINT" else "INT"
+        if bits == 64:
+            kind += "64"
+        low = low if child.min_value is None else child.min_value
+        high = high if child.max_value is None else child.max_value
+        words = tuple(((low >> shift) & UINT32_MAX, (high >> shift) & UINT32_MAX)
+                      for shift in range(0, bits, 32))
+        return member, kind, words
+    if child.type in ("BSTR", "TSTR"):
+        maximum = UINT32_MAX if child.max_size is None else child.max_size
+        minimum = child.min_size or 0
+        if minimum <= UINT32_MAX and (child.max_size is None or maximum < UINT32_MAX):
+            return member, child.type, ((minimum, maximum),)
+    if child.type == "BOOL":
+        return member, "BOOL", ((0, 0),)
+    if (child.type == "FLOAT" and (child.min_size, child.max_size) == (4, 4)
+            and child.min_value is None and child.max_value is None):
+        return member, "FLOAT32", ((0, 0),)
+    return None
+
+
+def compact_map_members(node):
+    """Lower the map envelope and delegate other value shapes to the ordinary generator."""
+    if (node.type != "MAP" or node.key or node.tags or (node.min_qty, node.max_qty) != (1, 1)
+            or len(node.value) > 32 or node.add_defines
+            or (node.mode == "decode" and not node.unordered_maps)):
+        return None
+
+    fields = []
+    callbacks = {}
+    keys = set()
+    for child in node.value:
+        key = child.key
+        if (not key or key.type != "UINT" or key.value is None or not 0 <= key.value <= 65535
+                or key.value in keys or key.tags or (key.min_qty, key.max_qty) != (1, 1)
+                or child.min_qty not in (0, 1) or child.max_qty != 1 or child.default is not None):
+            return None
+        keys.add(key.value)
+        res_var = node.full_result_var()
+        member = "" if res_var == child.val_result_var() else child.var_name()
+        present = child.present_var_name() if child.present_var_condition() else None
+        scalar = (None if child.presence_name and not child.present_var_condition()
+                  else compact_scalar(child, member))
+        if scalar is None:
+            # Required inline containers can span several members of the parent.
+            # Optional compound values may have a separate generated C struct.
+            member = ""
+            ctype = node.full_type_name()
+            if child.present_var_condition() and child.repeated_type_def_condition():
+                member = child.var_name()
+                res_var = child.repeated_result_var()
+                ctype = child.repeated_type_name()
+            body = child.repeated_xcode(res_var=res_var, with_key=False)
+            callbacks[key.value] = (ctype, body)
+            kind, ranges = "VALUE", ()
+        else:
+            member, kind, ranges = scalar
+        fields.append(CompactField(key.value, member, present, kind, ranges))
+    return fields, callbacks
+
+
+def compact_map_depths(schema, candidates, callbacks):
+    """Count container backups when every nested codec is another compact map."""
+    depths = {}
+
+    def depth(node):
+        name = node.xcode_func_name()
+        if name not in candidates or name in depths:
+            return depths.get(name)
+        depths[name] = None
+        maximum = 0
+        for child in node.value:
+            if child.key.value not in callbacks.get(name, {}):
+                continue  # A shared scalar needs no backup or map-search flags.
+            if child.type != "OTHER" or child.tags or child.cbor:
+                return None
+            nested = depth(schema[child.value])
+            if nested is None:
+                return None
+            maximum = max(maximum, nested)
+        depths[name] = maximum + 1
+        return depths[name]
+
+    for node in schema.values():
+        depth(node)
+    return depths
+
+
+def render_compact_maps(maps, *, shared):
+    if not maps:
+        return ""
+
+    ranges = {}
+    words = []
+    tables = []
+    linkage = "" if shared else "static "
+    for name, (ctype, members) in maps.items():
+        declarations = []
+        items = []
+        for item in members:
+            key, field, present, kind, limits = item
+            offset = f"offsetof({ctype}, {field})" if field else "0"
+            if kind in ("UINT", "INT", "UINT64", "INT64"):
+                width = f"sizeof((({ctype} *)0)->{field})" if field else f"sizeof({ctype})"
+                width_check = "== 8" if kind in ("UINT64", "INT64") else "<= 4"
+                declarations.append(
+                    f'_Static_assert({width} {width_check}, "unsupported compact member size");'
+                )
+            elif kind in ("INLINE_BSTR", "INLINE_TSTR"):
+                width = len(limits)
+                capacity = limits[-1][1]
+                value = f"((({ctype} *)0)->{field})" if field else f"(*({ctype} *)0)"
+                if kind == "INLINE_TSTR":
+                    layout = f"_Generic(&{value}, char (*)[{capacity + 1}]: 1, default: 0)"
+                else:
+                    prefix = f"{field}." if field else ""
+                    layout = (f"offsetof({ctype}, {prefix}size) == {offset}"
+                              f" && offsetof({ctype}, {prefix}bytes) == {offset} + sizeof(size_t)"
+                              f" && _Generic(&{value}.size, size_t *: 1, default: 0)"
+                              f" && _Generic(&{value}.bytes, uint8_t (*)[{max(1, capacity)}]: 1, default: 0)")
+                declarations.append(f'_Static_assert({layout}, "unsupported compact inline string layout");')
+            else:
+                width = "0"
+            present = "UINT16_MAX" if present is None else f"offsetof({ctype}, {present})"
+            if limits and limits not in ranges:
+                ranges[limits] = len(words)
+                words.extend(limits)
+            index = ranges.get(limits, 0)
+            items.append(
+                f"	{{{offset}, {present}, {key}, (ZCBOR_COMPACT_{kind} << 4) | {width}, {index}}},"
+            )
+        if any(field.member or field.present for field in members):
+            declarations.append(
+                f'_Static_assert(sizeof({ctype}) <= UINT16_MAX, "compact map is too large");'
+            )
+        if items:
+            declarations.extend([
+                f"static const struct zcbor_compact_field fields_{name}[] = {{", *items, "};",
+            ])
+        table = f"fields_{name}" if items else "NULL"
+        pool = "compact_ranges" if any(f.ranges for f in members) else "NULL"
+        tables.append(linesep.join([
+            *declarations,
+            f"{linkage}const struct zcbor_compact_map {name} = {{",
+            f"	{table}, {pool}, {len(members)}", "};",
+        ]))
+    if ranges:
+        limits = [
+            f"	{{UINT32_C(0x{low:x}), UINT32_C(0x{high:x})}},"
+            for low, high in words
+        ]
+        tables.insert(0, linesep.join([
+            "static const struct zcbor_compact_range compact_ranges[] = {", *limits, "};",
+        ]))
+    return (linesep * 2).join(tables)
+
+
 class CodeRenderer:
+    # Optional typed storage callbacks supplied by a generator client.
+    storage_codecs = ()
+
     def __init__(
         self,
         *,
@@ -4366,6 +4694,7 @@ class CodeRenderer:
         git_sha="",
         file_header="",
         default_max_qty_define="ZCBOR_DEFAULT_MAX_QTY",
+        compact_maps=False,
     ):
         super(CodeRenderer, self).__init__()
         self.entry_types = entry_types
@@ -4376,6 +4705,7 @@ class CodeRenderer:
         self.sorted_types = dict()
         self.functions = dict()
         self.type_defs = dict()
+        self.named_enums = dict()
         self.defines = dict()
 
         if isinstance(modes, str):
@@ -4383,6 +4713,17 @@ class CodeRenderer:
         assert isinstance(modes, list), "modes must be a list of strings."
 
         self.needs_map_smart_search = {"encode": False, "decode": False}
+        self.compact = {}
+        self.compact_tables = {}
+        self.compact_callbacks = {}
+        self.compact_depths = {}
+        self.compact_prefix = ""
+        if compact_maps and self.entry_types[modes[0]]:
+            # Different schemas may use the same private type name. Scope external
+            # descriptors by a public entry and delimit its name unambiguously.
+            entry = self.entry_types[modes[0]][0].var_func_name(with_prefix=True)
+            self.compact_prefix = f"zcbor_map_{len(entry)}_{entry}_"
+        ranges = set()
 
         # Sort type definitions so the typedefs will come in the correct order in the header file
         # and the function in the correct order in the c file.
@@ -4391,6 +4732,26 @@ class CodeRenderer:
                 sorted(self.entry_types[mode], key=lambda _type: _type.depends_on(), reverse=False)
             )
 
+            candidates = {}
+            callbacks = {}
+            self.compact_callbacks[mode] = callbacks
+            if compact_maps and self.sorted_types[mode]:
+                schema = self.sorted_types[mode][0].my_types
+                for elem in schema.values():
+                    layout = compact_map_members(elem)
+                    if layout is None:
+                        continue
+                    members, value_code = layout
+                    combined = ranges | {field.ranges for field in members}
+                    if sum(map(len, combined)) <= 256:
+                        candidates[elem.xcode_func_name()] = (elem.full_type_name(), members)
+                        if value_code:
+                            callbacks[elem.xcode_func_name()] = value_code
+                        ranges = combined
+            self.compact_depths[mode] = (
+                compact_map_depths(schema, candidates, callbacks) if candidates else {}
+            )
+            self.compact[mode] = candidates
             self.functions[mode] = self.unique_funcs(mode)
             self.functions[mode] = self.used_funcs(mode)
             self.type_defs[mode] = self.unique_types(mode)
@@ -4398,7 +4759,9 @@ class CodeRenderer:
 
             if mode == "decode":
                 self.needs_map_smart_search[mode] = any(
-                    t.elem_needs_map_smart_search(False) for t in self.sorted_types[mode]
+                    (self.compact_name(t.xcode_func_name()) not in self.compact_tables[mode]
+                     or not self.compact_depths[mode].get(t.xcode_func_name()))
+                    and t.elem_needs_map_smart_search(False) for t in self.sorted_types[mode]
                 )
 
         self.version = __version__
@@ -4420,8 +4783,9 @@ at: ''' + datetime.now().strftime('%Y-%m-%d %H:%M:%S') if self.print_time else '
         """
         type_names = {}
         out_types = []
+        named_enums = {}
         for mtype in self.sorted_types[mode]:
-            for type_def in mtype.type_def():
+            for type_def in mtype.type_def(named_enums):
                 type_name = type_def[1]
                 if type_name not in type_names.keys():
                     type_names[type_name] = type_def[0]
@@ -4433,7 +4797,55 @@ Please change one or both names. They are
 {linesep.join(type_names[type_name])}
 and
 {linesep.join(type_def[0])}"""
+        self.named_enums[mode] = named_enums
         return out_types
+
+    def rendered_type_definitions(self, mode):
+        """Return ordered (C tag or singleton CDDL rule, declaration) pairs."""
+        by_name = {name: declaration for declaration, name in self.type_defs[mode]}
+        tags = {name.split()[-1] for name in by_name}
+        bodies = {name: f"{name} {{{linesep}{linesep.join(declaration[1:])};"
+                  for name, declaration in by_name.items()}
+        singletons = []
+        for rule, node in self.named_enums[mode].items():
+            choices = node.value if node.type == "UNION" else [node]
+            if not all(child.type in ("UINT", "NINT") and child.value is not None
+                       and INT32_MIN <= child.value <= INT32_MAX
+                       and child.int_val(force_literal=True) == child.value for child in choices):
+                continue
+            if len({child.value for child in choices}) != len(choices):
+                continue  # The existing discriminator uses ordinal values for ambiguous choices.
+            wrapper = node.raw_type_name()
+            if node.type == "UNION" and by_name.get(wrapper) != node.enclose_struct(node.choice_var()):
+                continue  # Only replace a wrapper consisting solely of the choice member.
+            stem = node.c_identifier(rule.replace("-", "_")) + "_value"
+            tag = stem
+            suffix = 2
+            while tag in tags:
+                tag = f"{stem}_{suffix}"
+                suffix += 1
+            tags.add(tag)
+            enum = f"enum {tag}"
+            entries = [child.enum_var(True, use_val_define=True) + "," for child in choices]
+            if node.type != "UNION":
+                if rule in node.my_control_groups:
+                    # The .bits view already owns the ordinary singleton enumerator name.
+                    entries = [f"{tag}_c = {node.int_val()},"]
+                singletons.append((rule, linesep.join(node.enclose(f"typedef {enum}", entries)) + f" {tag};"))
+                continue
+            # C struct members introduce enum tags at file scope. C++ scopes that
+            # same tag and its enumerators inside the wrapper. Keep both interfaces.
+            field = node.enclose(enum, entries)
+            field[-1] += f" {node.choice_var_name()};"
+            bodies[wrapper] = linesep.join([
+                *node.enclose(wrapper, field)[:-1], "};",
+                "#ifdef __cplusplus", f"typedef {wrapper.split()[1]}::{tag} {tag};",
+                "#else", f"typedef {enum} {tag};", "#endif",
+            ])
+        return [*singletons, *bodies.items()]
+
+    def render_type_declarations(self, mode):
+        return (linesep * 2).join(body for _, body in self.rendered_type_definitions(mode))
 
     def unique_funcs(self, mode):
         """Return a list of encoder/decoder functions for all defined types, with duplicate
@@ -4456,7 +4868,23 @@ and
                         "names distinct."
                     )
 
-        return out_types
+        return [self.compact_function(xcoder, mode) for xcoder in out_types]
+
+    def compact_name(self, func_name):
+        return self.compact_prefix + func_name.split("_", 1)[1]
+
+    def compact_function(self, xcoder, mode):
+        mapping = self.compact[mode].get(xcoder.func_name)
+        if mapping is None or mapping[0] != xcoder.type_name:
+            return xcoder
+        name = self.compact_name(xcoder.func_name)
+        runtime = f"zcbor_compact_map_{mode}"
+        args = f"state, {struct_ptr_name(mode)}, &{name}"
+        if xcoder.func_name in self.compact_callbacks[mode]:
+            runtime += "_with_values"
+            args += f", value_{name}"
+        arg_type = xcoder.type_name if struct_ptr_name(mode) in xcoder.body else "void"
+        return xcoder._replace(type_name=arg_type, body=f"{runtime}({args})")
 
     def used_funcs(self, mode):
         """Return a list of encoder/decoder functions for all defined types, with unused
@@ -4470,14 +4898,38 @@ and
             )
             for func_type in self.entry_types[mode]
         ]
-        out_types = [func_type for func_type in mod_entry_types]
-        full_code = "".join([func_type[0] for func_type in mod_entry_types])
-        for func_type in reversed(self.functions[mode]):
-            func_name = func_type[1]
-            if func_type not in mod_entry_types and getrp(r"%s\W" % func_name).search(full_code):
-                full_code += func_type[0]
-                out_types.append(func_type)
-        return list(reversed(out_types))
+        mod_entry_types = [self.compact_function(xcoder, mode) for xcoder in mod_entry_types]
+        tables = {}
+        self.compact_tables[mode] = tables
+
+        def record_table(xcoder):
+            if xcoder.body.startswith(f"zcbor_compact_map_{mode}"):
+                tables[self.compact_name(xcoder.func_name)] = self.compact[mode][xcoder.func_name]
+                return xcoder.func_name not in self.compact_callbacks[mode]
+            return False
+
+        # Public compact entries call the runtime directly. Keep their typed
+        # state adapters only when referenced by a reachable function body.
+        entries = {xcoder.func_name: xcoder for xcoder in mod_entry_types}
+        available = {xcoder.func_name: xcoder for xcoder in self.functions[mode]}
+        available.update(entries)
+        pending = [xcoder for xcoder in mod_entry_types if not record_table(xcoder)]
+        used = set()
+        names = getrp(rf"\b{mode}_\w+")
+        while pending:
+            xcoder = pending.pop()
+            if xcoder.func_name in used:
+                continue
+            used.add(xcoder.func_name)
+            record_table(xcoder)
+            bodies = [xcoder.body]
+            if xcoder.body.startswith(f"zcbor_compact_map_{mode}"):
+                bodies.extend(body for _, body in self.compact_callbacks[mode].get(xcoder.func_name, {}).values())
+            pending.extend(available[name] for name in names.findall(linesep.join(bodies)) if name in available)
+
+        helpers = [xcoder for xcoder in self.functions[mode]
+                   if xcoder.func_name in used and xcoder.func_name not in entries]
+        return helpers + [xcoder for xcoder in reversed(mod_entry_types) if xcoder.func_name in used]
 
     def unique_defines(self, mode):
         """Return a mode-independent list of #defines for all defined types."""
@@ -4560,9 +5012,15 @@ static bool {xcoder.func_name}(
 
     def _calculate_elem_state_requirements(self, xcoder, mode):
         """Calculate state and flag requirements for unordered maps."""
-        base_states = f"{xcoder.val_define_name_or_lit('NUM_BACKUPS')} + ZCBOR_EXTRA_STATES"
+        name = xcoder.xcode_func_name()
+        compact_depth = None
+        if self.compact_name(name) in self.compact_tables[mode]:
+            compact_depth = self.compact_depths[mode].get(name)
+        backups = compact_depth or xcoder.val_define_name_or_lit("NUM_BACKUPS")
+        base_states = f"{backups} + ZCBOR_EXTRA_STATES"
         if not (
-            xcoder.unordered_maps
+            not compact_depth
+            and xcoder.unordered_maps
             and mode == "decode"
             and (num_flags := xcoder.num_map_search_flags()) not in ("", "0")
         ):
@@ -4581,6 +5039,14 @@ static bool {xcoder.func_name}(
     def render_entry_function(self, xcoder, mode):
         """Render a single entry function (API function) with signature and body."""
         func_name, func_arg = (xcoder.xcode_func_name(), struct_ptr_name(mode))
+        name = self.compact_name(func_name)
+        if name in self.compact_tables[mode] and func_name not in self.compact_callbacks[mode]:
+            return f"""
+{xcoder.public_xcode_func_sig()}
+{{
+	return zcbor_compact_{mode}(payload, payload_len, {func_arg}, payload_len_out, &{name});
+}}"""
+
         elem_count = "ZCBOR_LARGE_ELEM_COUNT" if mode == "decode" else "0"
 
         arg_list = [
@@ -4619,8 +5085,47 @@ static bool {xcoder.func_name}(
 #endif
 """
 
-    def render_c_file(self, header_file_name, mode):
+    def render_compact_callbacks(self, mode):
+        direction = "const " if mode == "encode" else ""
+        arg = struct_ptr_name(mode)
+        functions = []
+        for func_name, cases in self.compact_callbacks[mode].items():
+            name = self.compact_name(func_name)
+            if name not in self.compact_tables[mode]:
+                continue
+            lines = [f"static bool value_{name}(zcbor_state_t *state, {direction}void *data, uint16_t key)",
+                     "{", "	(void)data;", "	switch (key) {"]
+            for key, (ctype, body) in cases.items():
+                lines.append(f"	case {key}: {{")
+                if arg in body:
+                    lines.append(f"		{direction}{ctype} *{arg} = data;")
+                if "tmp_str" in body:
+                    lines.append("		struct zcbor_string tmp_str;")
+                if "int_res" in body:
+                    lines.append("		bool int_res;")
+                lines.extend([f"		return {body};", "	}"])
+            lines.extend(["	default:", "		return false;", "	}", "}"])
+            functions.append(linesep.join(lines))
+        return (linesep * 2).join(functions)
+
+    def render_storage_codecs(self, mode):
+        return linesep.join(codec.helper(mode) for codec in self.storage_codecs)
+
+    def render_c_file(self, header_file_name, mode, shared_tables=False):
         """Render the entire generated C file contents."""
+        compact = self.compact_tables[mode]
+        compact_data = ""
+        compact_header = ""
+        if compact or any(isinstance(codec, InlineString) for codec in self.storage_codecs):
+            compact_header = '#include "zcbor_compact.h"\n'
+        if compact:
+            if shared_tables:
+                compact_data = linesep.join(
+                    f"extern const struct zcbor_compact_map {name};" for name in compact
+                )
+            else:
+                compact_data = render_compact_maps(compact, shared=False)
+
         log_result_define = """#define log_result(state, result, func) \
 do { \\
 	if (!result) { \\
@@ -4640,15 +5145,15 @@ do { \\
 #include "zcbor_{mode}.h"
 #include "{header_file_name}"
 #include "zcbor_print.h"
-
+{compact_header}{self.render_storage_codecs(mode)}
 {self.render_cast_macro(mode)}
 
 {self.render_smart_search_check() if self.needs_map_smart_search[mode] else ''}
-{log_result_define}
+{log_result_define}{linesep * 2 + compact_data if compact_data else ""}
 
 {linesep.join([self.render_forward_declaration(xcoder, mode) for xcoder in self.functions[mode]])}
 
-{linesep.join([self.render_function(xcoder, mode) for xcoder in self.functions[mode]])}
+{self.render_compact_callbacks(mode) + linesep if self.compact_callbacks[mode] else ""}{linesep.join([self.render_function(xcoder, mode) for xcoder in self.functions[mode]])}
 
 {linesep.join([self.render_entry_function(xcoder, mode) for xcoder in self.entry_types[mode]])}
 """
@@ -4686,28 +5191,30 @@ extern "C" {{
         # The enums (from control groups) are never function arguments, and must be left out
         # because they are compatible with integer types, so e.g. two enums would clash.
         type_names = [n for _, n in self.type_defs[mode] if not n.startswith("enum ")]
-        if not type_names:
-            return "#define ZCBOR_CUSTOM_CAST_FP(func) ZCBOR_CAST_FP(func)"
         c = "" if mode == "decode" else "const "
+        fallback = "ZCBOR_CAST_FP(func)"
+        # A typedef may alias an enum or a built-in integer. Independent
+        # _Generic expressions keep compatible C types out of the same arm list.
+        storage = sorted({codec.ctype for codec in self.storage_codecs})
+        for name in storage:
+            fallback = (f"_Generic((func), bool(*)(zcbor_state_t *, {c}{name} *): "
+                        f"((zcbor_{mode}r_t *)func), default: {fallback})")
+        if not type_names:
+            return f"#define ZCBOR_CUSTOM_CAST_FP(func) {fallback}"
         lines = list(f"bool(*)(zcbor_state_t *, {c}{n} *): " for n in type_names)
         maxline = max(len(line) for line in lines)
         lines = (line.ljust(maxline) + f"((zcbor_{mode}r_t *)func)" for line in lines)
         body = ", \\\n\t".join(lines)
         return f"""#define ZCBOR_CUSTOM_CAST_FP(func) _Generic((func), \\
 	{body}, \\
-	default: ZCBOR_CAST_FP(func))"""
+	default: {fallback})"""
 
     def render_type_file(self, header_guard, modes):
         defines = self.defines[modes[0]]
         if any(self.defines[mode] != defines for mode in modes[1:]):
             raise ValueError("Encode and decode produced different #defines for the shared header.")
         defines_doc = "/** Generated #defines (because of --defines). Edit at your own risk. */"
-        body = (linesep + linesep).join(
-            [
-                f"{typedef[1]} {{{linesep}{linesep.join(typedef[0][1:])};"
-                for typedef in self.type_defs[modes[0]]
-            ]
-        )
+        body = self.render_type_declarations(modes[0])
         return f"""/*{self.render_file_header(" *")}
  */
 
@@ -4793,16 +5300,30 @@ target_include_directories({target_name} PUBLIC
         output_h_dir=None,
         quiet=False,
     ):
+        type_def_name = Path(include_prefix, Path(type_file.name).name)
+        shared_tables = "tables" in c_files
+        if shared_tables:
+            tables = {}
+            for mode in modes:
+                for name, table in self.compact_tables[mode].items():
+                    if name in tables and tables[name] != table:
+                        raise CddlParsingError(f"Inconsistent compact map layout for {name}.")
+                    tables[name] = table
+            print_unless_quiet(quiet, "Writing to " + c_files["tables"].name)
+            c_files["tables"].write(f"""/*{self.render_file_header(" *")}
+ */
+
+#include "{type_def_name}"
+#include "zcbor_compact.h"
+
+{render_compact_maps(tables, shared=True)}
+""")
+
         for mode in modes:
             h_name = Path(include_prefix, Path(h_files[mode].name).name)
 
-            # Create and populate the generated c and h file.
-            makedirs(path.dirname(Path(c_files[mode].name).absolute()), exist_ok=True)
-
-            type_def_name = Path(include_prefix, Path(type_file.name).name)
-
             print_unless_quiet(quiet, "Writing to " + c_files[mode].name)
-            c_files[mode].write(self.render_c_file(h_name, mode))
+            c_files[mode].write(self.render_c_file(h_name, mode, shared_tables))
 
             print_unless_quiet(quiet, "Writing to " + h_files[mode].name)
             h_files[mode].write(
@@ -4884,6 +5405,11 @@ Can also generate C code for validation/encoding/decoding of CBOR."""
     parser.add_argument("--version", action="version", version=f"zcbor {__version__}")
 
     subparsers = parser.add_subparsers()
+    if __package__:
+        from .project import add_parser as add_project_parser
+    else:
+        from project import add_parser as add_project_parser
+    add_project_parser(subparsers, sys.modules[__name__])
     code_parser = subparsers.add_parser(
         "code",
         description="""Parse a CDDL file and produce C code that validates and xcodes CBOR.
@@ -5067,6 +5593,14 @@ cmake file if so.
 Enabling --unordered-maps places some restrictions on the level of ambiguity allowed between map
 keys in a map.
 This option only affects decoding (--decode/-d).""",
+    )
+    code_parser.add_argument(
+        "--compact-maps",
+        action="store_true",
+        help="""[EXPERIMENTAL] Use shared C codecs and constant field tables for supported
+integer-key maps. Decoding additionally requires --unordered-maps. Other maps
+and editable --defines output retain the regular generator. With both directions,
+compile the generated _tables.c alongside _encode.c and _decode.c.""",
     )
     code_parser.set_defaults(process=process_code)
 
@@ -5285,6 +5819,10 @@ def process_code(args):
             or add_mode_to_fname(args.output_h or Path(cmake_dir, "include", f"{filenames}.h"), mode)
         )
 
+    if args.compact_maps and len(modes) == 2:
+        base = args.output_c or Path(cmake_dir, "src", f"{filenames}.c")
+        output_c["tables"] = create_and_open(add_mode_to_fname(base, "tables"))
+
     out_c_parent = Path(output_c[modes[0]].name).parent
     out_h_parent = Path(output_h[modes[0]].name).parent
 
@@ -5305,6 +5843,7 @@ def process_code(args):
             git_sha=git_sha,
             file_header=args.file_header,
             default_max_qty_define=default_max_qty_define,
+            compact_maps=args.compact_maps,
         )
     except CddlParsingError as e:
         print(format_parsing_error(e))
@@ -5323,6 +5862,7 @@ def process_code(args):
         copyfile(Path(h_code_dir, "zcbor_decode.h"), Path(new_h_code_dir, "zcbor_decode.h"))
         copyfile(Path(h_code_dir, "zcbor_encode.h"), Path(new_h_code_dir, "zcbor_encode.h"))
         copyfile(Path(h_code_dir, "zcbor_common.h"), Path(new_h_code_dir, "zcbor_common.h"))
+        copyfile(Path(h_code_dir, "zcbor_compact.h"), Path(new_h_code_dir, "zcbor_compact.h"))
         copyfile(Path(h_code_dir, "zcbor_tags.h"), Path(new_h_code_dir, "zcbor_tags.h"))
         copyfile(Path(h_code_dir, "zcbor_print.h"), Path(new_h_code_dir, "zcbor_print.h"))
         c_code_dir = new_c_code_dir

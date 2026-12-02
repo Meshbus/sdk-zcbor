@@ -11,6 +11,7 @@
 #include <inttypes.h>
 #include "zcbor_decode.h"
 #include "zcbor_common.h"
+#include "zcbor_compact.h"
 #include "zcbor_print.h"
 
 
@@ -2003,6 +2004,22 @@ bool zcbor_multi_decode_w_backup(size_t min_decode,
 	return multi_decode_backup(min_decode, max_decode, num_decode, decoder, state, result, result_len, true);
 }
 
+bool zcbor_multi_decode_uint16(size_t min_decode, size_t max_decode, uint16_t *num_decode,
+		zcbor_decoder_t decoder, zcbor_state_t *state, void *result,
+		size_t result_len, bool backup)
+{
+	size_t count;
+
+	ZCBOR_CHECK_NULL(state);
+	ZCBOR_CHECK_ERROR();
+	ZCBOR_ERR_IF(max_decode > UINT16_MAX, ZCBOR_ERR_WRONG_RANGE);
+	if (!multi_decode_backup(min_decode, max_decode, &count, decoder,
+			state, result, result_len, backup)) {
+		return false;
+	}
+	*num_decode = (uint16_t)count;
+	return true;
+}
 
 bool zcbor_present_decode(bool *present,
 		zcbor_decoder_t decoder,
@@ -2040,4 +2057,158 @@ void zcbor_new_decode_state(zcbor_state_t *state_array, size_t n_states,
 		uint8_t *flags, size_t flags_bytes)
 {
 	zcbor_new_state(state_array, n_states, payload, payload_len, elem_count, flags, flags_bytes);
+}
+
+
+bool zcbor_inline_string_decode(zcbor_state_t *state, uint8_t *bytes, size_t *length, bool text,
+		const struct zcbor_compact_range *ranges, size_t count)
+{
+	struct zcbor_string str;
+
+	if (!(text ? zcbor_tstr_decode(state, &str) : zcbor_bstr_decode(state, &str))) {
+		return false;
+	}
+	if (!zcbor_inline_length_valid(str.len, ranges, count)) {
+		ZCBOR_ERR(ZCBOR_ERR_WRONG_RANGE);
+	}
+	if (text) {
+		if (!zcbor_compact_text_valid(str.value, str.len)) {
+			ZCBOR_ERR(ZCBOR_ERR_WRONG_VALUE);
+		}
+		bytes[str.len] = 0;
+	} else {
+		*length = str.len;
+	}
+	memcpy(bytes, str.value, str.len);
+	return true;
+}
+
+
+bool zcbor_compact_map_decode_with_values(zcbor_state_t *state, void *result,
+		const struct zcbor_compact_map *map, zcbor_compact_decode_value_t *value_cb)
+{
+	const struct zcbor_compact_field *fields = map->fields;
+	const size_t count = map->count;
+	uint8_t *data = result;
+	uint32_t required = 0;
+	uint32_t seen = 0;
+
+	if (!zcbor_map_start_decode(state)) {
+		return false;
+	}
+	for (size_t i = 0; i < count; ++i) {
+		if (fields[i].present == UINT16_MAX) {
+			required |= UINT32_C(1) << i;
+		} else {
+			*(bool *)(data + fields[i].present) = false;
+		}
+	}
+	while (!zcbor_array_at_end(state)) {
+		uint32_t key;
+
+		if (!zcbor_uint32_decode(state, &key)) {
+			goto fail;
+		}
+		size_t i = 0;
+
+		while (i < count && fields[i].key != key) {
+			++i;
+		}
+		if (i == count || (seen & (UINT32_C(1) << i)) != 0) {
+			zcbor_error(state, ZCBOR_ERR_ELEMS_NOT_PROCESSED);
+			goto fail;
+		}
+
+		const struct zcbor_compact_field *field = &fields[i];
+		void *value = field->offset ? data + field->offset : data;
+		uint8_t width = field->kind_size & 0x0f;
+		uint8_t kind = field->kind_size >> 4;
+		bool ok;
+
+		switch (kind) {
+		case ZCBOR_COMPACT_UINT64:
+		case ZCBOR_COMPACT_UINT:
+			ok = zcbor_uint_decode(state, value, width);
+			break;
+		case ZCBOR_COMPACT_INT64:
+		case ZCBOR_COMPACT_INT:
+			ok = zcbor_int_decode(state, value, width);
+			break;
+		case ZCBOR_COMPACT_BOOL:
+			ok = zcbor_bool_decode(state, value);
+			break;
+		case ZCBOR_COMPACT_BSTR:
+			ok = zcbor_bstr_decode(state, value);
+			break;
+		case ZCBOR_COMPACT_TSTR:
+			ok = zcbor_tstr_decode(state, value);
+			break;
+		case ZCBOR_COMPACT_INLINE_BSTR: {
+			size_t len;
+
+			ok = zcbor_inline_string_decode(state, (uint8_t *)value + sizeof(len), &len,
+					false, map->ranges + field->range, width);
+			if (ok) {
+				memcpy(value, &len, sizeof(len));
+			}
+			break;
+		}
+		case ZCBOR_COMPACT_INLINE_TSTR:
+			ok = zcbor_inline_string_decode(state, value, NULL, true,
+					&map->ranges[field->range], width);
+			break;
+		case ZCBOR_COMPACT_VALUE:
+			if (value_cb == NULL) {
+				zcbor_error(state, ZCBOR_ERR_BAD_ARG);
+				goto fail;
+			}
+			ok = value_cb(state, value, field->key);
+			break;
+		default:
+			ok = zcbor_float32_decode(state, value);
+			break;
+		}
+		if (!ok) {
+			goto fail;
+		}
+		if (kind < ZCBOR_COMPACT_INLINE_BSTR && map->ranges &&
+		    !zcbor_compact_in_range(value, field->kind_size, &map->ranges[field->range])) {
+			zcbor_error(state, ZCBOR_ERR_WRONG_RANGE);
+			goto fail;
+		}
+		seen |= UINT32_C(1) << i;
+		if (field->present != UINT16_MAX) {
+			*(bool *)(data + field->present) = true;
+		}
+	}
+	if ((seen & required) != required) {
+		zcbor_error(state, ZCBOR_ERR_ELEM_NOT_FOUND);
+		goto fail;
+	}
+	if (zcbor_map_end_decode(state)) {
+		return true;
+	}
+
+fail:
+	(void)zcbor_list_map_end_force_decode(state);
+	return false;
+}
+
+
+bool zcbor_compact_map_decode(zcbor_state_t *state, void *result,
+		const struct zcbor_compact_map *map)
+{
+	return zcbor_compact_map_decode_with_values(state, result, map, NULL);
+}
+
+
+int zcbor_compact_decode(const uint8_t *payload, size_t payload_len, void *result,
+		size_t *payload_len_out, const struct zcbor_compact_map *map)
+{
+	zcbor_state_t states[ZCBOR_COMPACT_STATES];
+
+	zcbor_compact_entry_start(states, payload, payload_len, ZCBOR_LARGE_ELEM_COUNT);
+	bool ok = zcbor_compact_map_decode(states, result, map);
+
+	return zcbor_entry_function_result(states, ok, payload, payload_len, payload_len_out);
 }

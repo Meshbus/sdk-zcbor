@@ -1,5 +1,6 @@
 /*
  * Copyright (c) 2020 Nordic Semiconductor ASA
+ * SPDX-FileCopyrightText: FoBE Studio
  *
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -10,6 +11,7 @@
 #include <inttypes.h>
 #include <string.h>
 #include "zcbor_common.h"
+#include "zcbor_compact.h"
 #include "zcbor_print.h"
 
 _Static_assert((sizeof(size_t) == sizeof(void *)),
@@ -572,7 +574,7 @@ static int entry_function_setup(zcbor_state_t *states)
 
 /* Turn the return value @p ret of an entry function's top-level function into an
  * error code, and populate @p payload_len_out. */
-static int entry_function_result(zcbor_state_t *states, bool ret,
+int zcbor_entry_function_result(zcbor_state_t *states, bool ret,
 	const uint8_t *payload, size_t payload_len, size_t *payload_len_out)
 {
 	bool backups_left = (states[0].constant_state->current_backup != 0);
@@ -638,7 +640,7 @@ int zcbor_entry_function_with_elem_states(const uint8_t *payload, size_t payload
 		return err;
 	}
 
-	return entry_function_result(states, func(&states[0], result), payload, payload_len,
+	return zcbor_entry_function_result(states, func(&states[0], result), payload, payload_len,
 			payload_len_out);
 }
 
@@ -658,7 +660,7 @@ int zcbor_entry_function_encode(uint8_t *payload, size_t payload_len,
 		return err;
 	}
 
-	return entry_function_result(states, func(&states[0], input), payload, payload_len,
+	return zcbor_entry_function_result(states, func(&states[0], input), payload, payload_len,
 			payload_len_out);
 }
 
@@ -803,4 +805,108 @@ bool zcbor_cast_error(zcbor_state_t *state, void *unused)
 	zcbor_log("This function should never be called.\n");
 	zcbor_log("It means ZCBOR_CAST_FP() was called with a bad function pointer.\n");
 	ZCBOR_ERR(ZCBOR_ERR_BAD_ARG);
+}
+
+
+void zcbor_compact_entry_start(zcbor_state_t *states, const uint8_t *payload,
+		size_t payload_len, size_t elem_count)
+{
+	zcbor_new_state(states, ZCBOR_COMPACT_STATES, payload, payload_len, elem_count, NULL, 0);
+	(void)entry_function_setup(states);
+}
+
+
+bool zcbor_inline_length_valid(size_t length, const struct zcbor_compact_range *ranges,
+		size_t count)
+{
+	for (size_t i = 0; i < count; ++i) {
+		if (length >= ranges[i].min && length <= ranges[i].max) {
+			return true;
+		}
+	}
+	return false;
+}
+
+
+bool zcbor_compact_length_valid(size_t length, const struct zcbor_compact_range *ranges,
+		uint8_t count)
+{
+	return zcbor_inline_length_valid(length, ranges, count);
+}
+
+
+/* NUL-terminated C text can store only NUL-free UTF-8. */
+bool zcbor_compact_text_valid(const uint8_t *text, size_t length)
+{
+	for (size_t i = 0; i < length;) {
+		uint8_t lead = text[i++];
+
+		if (lead == 0) {
+			return false;
+		}
+		if (lead < 0x80) {
+			continue;
+		}
+		size_t count = lead < 0xe0 ? 1 : lead < 0xf0 ? 2 : 3;
+
+		if (lead < 0xc2 || lead > 0xf4 || count > length - i) {
+			return false;
+		}
+		/* Exclude overlong encodings, surrogates and values above U+10FFFF. */
+		if ((lead == 0xe0 && text[i] < 0xa0) || (lead == 0xed && text[i] >= 0xa0)
+		 || (lead == 0xf0 && text[i] < 0x90) || (lead == 0xf4 && text[i] >= 0x90)) {
+			return false;
+		}
+		while (count--) {
+			if ((text[i++] & 0xc0) != 0x80) {
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
+
+bool zcbor_compact_in_range(const void *data, uint8_t kind_size,
+		const struct zcbor_compact_range *range)
+{
+	switch (kind_size >> 4) {
+	case ZCBOR_COMPACT_UINT64:
+	case ZCBOR_COMPACT_INT64: {
+		uint64_t low = ((uint64_t)range[1].min << 32) | range[0].min;
+		uint64_t high = ((uint64_t)range[1].max << 32) | range[0].max;
+		uint64_t value;
+		/* Bias the sign bit so unsigned comparison also orders signed values. */
+		uint64_t bias = (kind_size >> 4) == ZCBOR_COMPACT_INT64 ? UINT64_C(1) << 63 : 0;
+
+		memcpy(&value, data, sizeof(value));
+		return (value ^ bias) >= (low ^ bias) && (value ^ bias) <= (high ^ bias);
+	}
+	case ZCBOR_COMPACT_INT:
+	case ZCBOR_COMPACT_UINT: {
+		size_t size = kind_size & 0x0f;
+		uint32_t value = 0;
+#ifdef ZCBOR_BIG_ENDIAN
+		memcpy((uint8_t *)&value + sizeof(value) - size, data, size);
+#else
+		memcpy(&value, data, size);
+#endif
+		if ((kind_size >> 4) == ZCBOR_COMPACT_INT) {
+			uint32_t sign = UINT32_C(1) << (size * 8 - 1);
+			int32_t signed_value = (int32_t)((value ^ sign) - sign);
+
+			return signed_value >= (int32_t)range->min &&
+				signed_value <= (int32_t)range->max;
+		}
+		return value >= range->min && value <= range->max;
+	}
+	case ZCBOR_COMPACT_BSTR:
+	case ZCBOR_COMPACT_TSTR: {
+		size_t len = ((const struct zcbor_string *)data)->len;
+
+		return len >= range->min && (range->max == UINT32_MAX || len <= range->max);
+	}
+	default:
+		return true;
+	}
 }

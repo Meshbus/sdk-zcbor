@@ -303,6 +303,66 @@ The tests require [Zephyr](https://github.com/zephyrproject-rtos/zephyr) (if you
 
 The generated C code is C++ compatible.
 
+Named integer choices
+---------------------
+
+A named group choice such as `mode = &(off: 0, on: 3)` exposes
+`mode_value` in the generated types header. C callers can declare
+`enum mode_value mode = mode_on_c;`. C++ callers can use
+`mode_value mode = mode_value::mode_on_c;`. The existing `struct mode`
+and its `mode_choice` member use the same enum and keep their layout.
+This applies to distinct integer literals in the signed 32-bit range,
+including sparse choices. A one-value choice also exposes its enum
+without adding storage to messages. If the tag is already taken, the
+generator appends a numeric suffix such as `_2`.
+
+Compact integer-key maps
+------------------------
+
+`zcbor code --compact-maps` can emit constant field tables backed by a shared
+codec. It handles named maps with zero to 32 distinct fixed unsigned 16-bit
+keys, each required or optional. A one-field map uses the C representation
+chosen by the regular generator, including a bare scalar pointer. The table
+handles signed and unsigned integers through 64 bits, booleans, byte/text
+strings, float32 and contiguous nonnegative named enums directly. For other
+value shapes, such as nested maps, bounded arrays, unions, other floating
+point widths, tags and literals, the table dispatches the value to generated
+code for that direction. The map keys and field presence still come from one
+shared descriptor. Unordered decoding requires `--unordered-maps` and
+rejects unknown, duplicate and missing required keys. Maps with dynamic
+keys, repeated keys, field defaults or editable `--defines` use the regular
+generator. Generating both directions produces a third source file,
+`<name>_tables.c`, containing one
+descriptor per compact map and one pool of bounds. Compile this file with
+the generated codecs and the matching zcbor runtime. The generated CMake
+target includes it automatically. Generating a single direction keeps its
+descriptors private to that source file.
+
+Generator clients can use `InlineString` to declare an owning C type for a
+bounded byte or text string. Supply its length intervals, C type and callback
+names, and pass the selected codecs to `CodeRenderer.storage_codecs`. Regular
+callbacks share their implementation with compact string fields. An integer
+length member such as `uint16_t` is supported by the typed byte-string
+callback when its capacity fits in that member.
+
+After parsing, a generator client can call `set_member_layout()` on a rule's
+member in both encoder and decoder trees. The options select the C member
+name, presence flag, metadata order and repetition count type. For example,
+`member.set_member_layout(name="items", count_type="uint16_t", metadata_first=True)`
+declares a 16-bit count before the inline array and checks that the schema's
+maximum count fits. A presence flag on a required map member is set on
+decode and checked on encode. Its key remains mandatory on the wire.
+
+A generator that supplies an inline string representation can override
+`CodeGenerator.compact_inline_string_ranges()` to return the allowed byte-length
+intervals. The shared codec supports a NUL-terminated `char[N+1]` for text
+and a `size_t size` followed by `uint8_t bytes[N]` for byte strings. It
+validates the length before copying, checks UTF-8 for text and excludes
+embedded NUL from this C text representation. It writes only the payload
+bytes to the wire. Up to 15 disjoint intervals fit in one field descriptor.
+More complex choices retain their generated value codec. The default
+generator continues to use `struct zcbor_string`.
+
 Build system
 ------------
 
@@ -518,6 +578,48 @@ Some places where zcbor is currently used:
 - [nRF Connect SDK's nrf_rpc](https://github.com/nrfconnect/sdk-nrfxlib/blob/main/nrf_rpc/nrf_rpc_cbor.c)
 
 
+Project generation
+==================
+
+Use the opt-in `project` command for a directory of related schemas. Each
+schema owns a C header, bounded text and byte strings use inline storage, and
+the selected roots share one pair of codec translation units. Unbounded
+strings borrow their input. The regular `code` command retains its defaults.
+
+```toml
+prefix = "app_"
+guard_prefix = "APP_"
+codec = "messages"
+public = ["report"]
+
+[layout.report]
+tag = "app_report"
+optional_presence_prefix = "has_"
+
+[layout.report.fields]
+payload = { size_type = "uint16_t" }
+"samples.sample" = { name = "samples", count_type = "uint16_t", metadata_first = true }
+```
+
+Field paths use CDDL labels. Both size and count overrides require a bound
+that fits in the specified C integer. A required field can declare a C
+presence flag. A bounded unsigned field can declare an enum tag and a
+`literals` prefix whose named CDDL integer constants span its wire range.
+`tag_prefixes` maps original C tag prefixes to project namespaces.
+
+```sh
+zcbor project --config project.toml --schema-dir schemas --output-dir build/generated
+```
+
+With `--smp`, each `<service>-mgmt-group-id` literal supplies a versioned
+16-bit address. Its high byte is the common protocol version. The corresponding
+`<service>-mgmt-commands` array contains labelled commands with an 8-bit
+`id` and a `read` or `write` operation (or both). Each operation names the
+`request` and `response` rules. Firmware route constants and the optional
+`--host-model` JSON export use the same validated operation list. The host
+export describes the supported bounded payload types and follows references
+from the selected operations and explicit entries.
+
 Command line documentation
 ==========================
 
@@ -527,17 +629,47 @@ zcbor --help
 ------------
 
 ```
-usage: zcbor [-h] [--version] {code,validate,convert} ...
+usage: zcbor [-h] [--version] {project,code,validate,convert} ...
 
 Parse a CDDL file and validate/convert between YAML, JSON, and CBOR. Can also
 generate C code for validation/encoding/decoding of CBOR.
 
 positional arguments:
-  {code,validate,convert}
+  {project,code,validate,convert}
+    project             Generate a multi-file CDDL project with a declarative
+                        public C layout.
 
 options:
   -h, --help            show this help message and exit
   --version             show program's version number and exit
+
+```
+
+zcbor project --help
+--------------------
+
+```
+usage: zcbor project [-h] --config CONFIG --schema-dir SCHEMA_DIR
+                     [--output-dir OUTPUT_DIR]
+                     [--entry-types ENTRY_TYPES [ENTRY_TYPES ...]]
+                     [--add-entry ADD_ENTRY] [--smp [SMP ...]]
+                     [--public-headers | --list-public-headers | --host-model]
+                     [--compact-maps]
+
+options:
+  -h, --help            show this help message and exit
+  --config CONFIG
+  --schema-dir SCHEMA_DIR
+  --output-dir OUTPUT_DIR
+  --entry-types ENTRY_TYPES [ENTRY_TYPES ...]
+                        Override default public codec entries
+  --add-entry ADD_ENTRY
+                        Add another codec or model root
+  --smp [SMP ...]       Include versioned SMP routes (default: all groups)
+  --public-headers
+  --list-public-headers
+  --host-model          Print JSON types and SMP routes to stdout
+  --compact-maps
 
 ```
 
@@ -553,6 +685,7 @@ usage: zcbor code [-h] -c CDDL [--no-prelude] [-v] [-q]
                   [--git-sha-header] [-b {8,16,32,64}]
                   [--include-prefix INCLUDE_PREFIX] [-s]
                   [--file-header FILE_HEADER] [--defines] [--unordered-maps]
+                  [--compact-maps]
 
 Parse a CDDL file and produce C code that validates and xcodes CBOR.
 The output from this script is a C file and a header file. The header file
@@ -670,6 +803,12 @@ options:
                         places some restrictions on the level of ambiguity
                         allowed between map keys in a map. This option only
                         affects decoding (--decode/-d).
+  --compact-maps        [EXPERIMENTAL] Use shared C codecs and constant field
+                        tables for supported integer-key maps. Decoding
+                        additionally requires --unordered-maps. Other maps and
+                        editable --defines output retain the regular
+                        generator. With both directions, compile the generated
+                        _tables.c alongside _encode.c and _decode.c.
 
 ```
 
