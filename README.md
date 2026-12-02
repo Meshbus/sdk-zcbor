@@ -623,6 +623,43 @@ With `--smp`, each `<service>-mgmt-group-id` literal supplies a versioned
 export describes the supported bounded payload types and follows references
 from the selected operations and explicit entries.
 
+### Swift, Kotlin/JVM and TypeScript clients
+
+Generate native types and CBOR codecs from the same entry rules as the C codecs.
+Each invocation writes one source file and includes the referenced rules.
+
+```sh
+zcbor project --config project.toml --schema-dir schemas \
+    --entry-types report --client-language swift --output-dir build/clients/swift
+```
+
+| Target | Source | Runtime dependency |
+| --- | --- | --- |
+| `swift` | `Models.swift` | SwiftCBOR 0.4.7 |
+| `kotlin` | `Models.kt` | Kotlin/JVM 1.9 or later with `co.nstant.in:cbor:0.9` |
+| `typescript` | `models.ts` | ES2022 with `@cbortech/cbor@0.27.3` |
+
+For a map named `report`, Swift decodes and re-encodes a payload with
+`try Report.decodeCBOR(data).encodeCBOR()`. Kotlin uses
+`Report.decodeCBOR(bytes).encodeCBOR()` and TypeScript uses
+`ReportCBOR.encode(ReportCBOR.decode(bytes))`.
+
+Use `--entry-types` to select payloads, or `--smp` to select the payloads of
+management groups. With neither option, generation starts at the project's
+public entries. `--add-entry` appends a root to any selection.
+Field names, integer keys, optionality, discriminants and bounds come from the
+CDDL. Project C layout options apply to the firmware generator.
+
+The client backends support a bounded subset, including labelled integer-key
+maps, named integer enums, discrete integer choices, fixed and tagged arrays,
+repeated elements, bounded strings, byte strings with multiple allowed length
+ranges and fixed-width floats. Readers accept definite and indefinite maps
+and arrays. They check field presence, duplicate keys, allowed values and
+lengths, and full input consumption. The embedded codec profile uses definite
+text and byte strings, NUL-free UTF-8 text and the declared float width.
+Unsupported constructs such as mixed float widths and `.default` produce
+a generation error and preserve the previous output file.
+
 Command line documentation
 ==========================
 
@@ -656,7 +693,9 @@ usage: zcbor project [-h] --config CONFIG --schema-dir SCHEMA_DIR
                      [--output-dir OUTPUT_DIR]
                      [--entry-types ENTRY_TYPES [ENTRY_TYPES ...]]
                      [--add-entry ADD_ENTRY] [--smp [SMP ...]]
-                     [--public-headers | --list-public-headers | --host-model]
+                     [--public-headers | --list-public-headers |
+                     --host-model |
+                     --client-language {swift,kotlin,typescript}]
                      [--compact-maps]
 
 options:
@@ -672,6 +711,9 @@ options:
   --public-headers
   --list-public-headers
   --host-model          Print JSON types and SMP routes to stdout
+  --client-language {swift,kotlin,typescript}
+                        Generate host types and CBOR codecs for the selected
+                        entry types
   --compact-maps
 
 ```

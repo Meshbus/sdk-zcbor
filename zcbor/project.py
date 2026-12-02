@@ -4,6 +4,7 @@
 """Generate a multi-file CDDL project with a declarative public C layout."""
 
 from dataclasses import dataclass
+from importlib import import_module
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -78,6 +79,11 @@ def add_parser(subparsers, zcbor):
     mode.add_argument(
         "--host-model", action="store_true", help="Print JSON types and SMP routes to stdout"
     )
+    mode.add_argument(
+        "--client-language",
+        choices=("swift", "kotlin", "typescript"),
+        help="Generate host types and CBOR codecs for the selected entry types",
+    )
     parser.add_argument("--compact-maps", action="store_true")
 
     def process(args):
@@ -102,7 +108,7 @@ def generate(zcbor, args):
         for rule in zcbor.CddlParser.get_types(path.read_text(encoding="utf-8"))
     }
     entries = list(config.public if args.entry_types is None else args.entry_types)
-    if args.host_model:
+    if args.host_model or (args.client_language and args.smp is not None):
         entries = list(args.entry_types or [])
     entries.extend(args.add_entry)
     unknown = (set(config.public) | set(entries) | config.layout.keys()) - owners.keys()
@@ -125,7 +131,7 @@ def generate(zcbor, args):
         return
     version, declarations, routes = None, {}, []
     macro = config.prefix.upper() + "SMP_"
-    if args.smp is not None or args.host_model:
+    if args.smp is not None or args.host_model or args.client_language:
         rules = read_rules(zcbor, schemas)
         if args.smp is not None:
             version, declarations, operation_entries, routes = compile_routes(
@@ -137,8 +143,26 @@ def generate(zcbor, args):
         print(json.dumps({"version": version, "types": host_types(rules, entries), "routes": routes}))
         return
     if not args.output_dir:
-        raise ValueError("--output-dir is required for C output")
+        raise ValueError("--output-dir is required for generated code")
     out = args.output_dir
+    if args.client_language:
+        if args.compact_maps:
+            raise ValueError("--compact-maps applies only to C output")
+        if not entries:
+            raise ValueError("client generation needs at least one entry type")
+        language = args.client_language
+        filenames = {"swift": "Models.swift", "kotlin": "Models.kt", "typescript": "models.ts"}
+        module = import_module(f"{__package__ + '.' if __package__ else ''}host_{language}")
+        source = getattr(module, f"render_{language}")(host_types(rules, entries, for_client=True))
+        out.mkdir(parents=True, exist_ok=True)
+        target = out / filenames[language]
+        data = source.encode("utf-8")
+        if not target.exists() or target.read_bytes() != data:
+            with TemporaryDirectory(dir=out) as temp:
+                staged = Path(temp) / target.name
+                staged.write_bytes(data)
+                staged.replace(target)
+        return
     out.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=out) as temp:
         stage = Path(temp)
